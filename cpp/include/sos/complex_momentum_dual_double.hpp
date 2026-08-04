@@ -24,6 +24,7 @@ public:
   int sign_sector_{0};
   std::vector<std::vector<int>> block_shifts;
 	std::vector<std::vector<int>> state_optimality_block_shifts;
+	std::vector<std::vector<int>> energy_shell_block_shifts;
   Lattice &lattice_;
 
   Eigen::MatrixXcd &FTx_;
@@ -117,7 +118,12 @@ public:
       auto ti_key = op_key_label(lattice_.TI_map_.at(key_dir_pos(nf)).first);
       //auto el = this->lattice_.variable_map_.at(ti_key);
 
-      add_zero_block_state(ti_key, i + 1 + shift, coeff);
+      // The odd subsector is represented as i*X throughout generate_block().
+      // Apply the same basis phase to its identity-row entries. This is
+      // immaterial when odd moments vanish, but required for models such as
+      // the transverse-field Ising chain where <X> can be nonzero.
+      add_zero_block_state(ti_key, i + 1 + shift,
+                           std::complex<double>{0., 1.} * coeff);
 
       i++;
     }
@@ -146,6 +152,17 @@ public:
 		  lattice_.state_optimality_states_[sign_sector_][1].size());
 	  state_optimality_block_shifts.assign(
 		  lattice_.Lx_, std::vector<int>(lattice_.Ly_, dimension));
+	}
+	void initialize_energy_shell_block_shifts()
+	{
+	  const int dimension = static_cast<int>(
+		  lattice_.energy_shell_states_[sign_sector_][0].size() +
+		  lattice_.energy_shell_states_[sign_sector_][1].size());
+	  energy_shell_block_shifts.assign(
+		  lattice_.Lx_, std::vector<int>(lattice_.Ly_, dimension));
+	  if (sign_sector_ == 0 && !energy_shell_block_shifts.empty() &&
+		  !energy_shell_block_shifts[0].empty())
+		++energy_shell_block_shifts[0][0];
 	}
   void initialize_blocks_general()
   {
@@ -397,6 +414,292 @@ shift={dim,0};
               << " s, entry_cache="
               << lattice_.state_optimality_entry_cache_.size() << std::endl;
   }
+
+  void generate_energy_shell_block(
+      std::map<std::string, symmetry_sector> &energy_shell_As)
+  {
+    if (!lattice_.energy_shell_hamiltonian_)
+      return;
+    const int even_dimension = static_cast<int>(
+        lattice_.energy_shell_states_[sign_sector_][0].size());
+    auto operators = lattice_.energy_shell_states_[sign_sector_][0];
+    operators.insert(operators.end(),
+        lattice_.energy_shell_states_[sign_sector_][1].begin(),
+        lattice_.energy_shell_states_[sign_sector_][1].end());
+
+    if (sign_sector_ == 0)
+    {
+      const int dim = energy_shell_block_shifts[0][0];
+      const auto add_identity_row_entry = [&](const std::string &moment,
+                                               int column,
+                                               std::complex<double> value) {
+        auto &cell = energy_shell_As[moment][sign_sector_][0][0];
+        const double re = value.real();
+        const double im = value.imag();
+        if (column == 0)
+        {
+          if (std::abs(im) > 1e-8)
+            throw std::logic_error(
+                "Hamiltonian identity entry is not Hermitian");
+          cell.add_values({0, 0}, re);
+          cell.add_values({dim, dim}, re);
+          return;
+        }
+        if (std::abs(re) > 1e-9)
+        {
+          cell.add_values({0, column}, re);
+          cell.add_values({column, 0}, re);
+          cell.add_values({dim, column + dim}, re);
+          cell.add_values({column + dim, dim}, re);
+        }
+        if (std::abs(im) > 1e-9)
+        {
+          cell.add_values({0, column + dim}, -im);
+          cell.add_values({column + dim, 0}, -im);
+          cell.add_values({dim, column}, im);
+          cell.add_values({column, dim}, im);
+        }
+      };
+
+      const auto &identity_entry = lattice_.get_energy_shell_entry(
+          {}, {}, 0, 0);
+      for (const auto &[label, term] : identity_entry.get_terms())
+      {
+        (void)label;
+        const auto relation = lattice_.TI_map_.at(key_dir_pos(term.get_op()));
+        const auto moment = op_key_label(relation.first);
+        if (moment != "0")
+          add_identity_row_entry(
+              moment, 0, 0.5 * term.get_coeff() * relation.second);
+      }
+
+      const double scale = 0.5 * std::sqrt(lattice_.Lx_ * lattice_.Ly_);
+      for (std::size_t index = 0; index < operators.size(); ++index)
+      {
+        const auto basis_phase =
+            index < static_cast<std::size_t>(even_dimension)
+                ? std::complex<double>{1., 0.}
+                : std::complex<double>{0., 1.};
+        const auto &entry = lattice_.get_energy_shell_entry(
+            {}, operators[index], 0, 0);
+        for (const auto &[label, term] : entry.get_terms())
+        {
+          (void)label;
+          const auto relation = lattice_.TI_map_.at(
+              key_dir_pos(term.get_op()));
+          const auto moment = op_key_label(relation.first);
+          if (moment != "0")
+            add_identity_row_entry(
+                moment, static_cast<int>(index) + 1,
+                term.get_coeff() * relation.second * basis_phase * scale);
+        }
+      }
+    }
+
+    for (std::size_t row = 0; row < operators.size(); ++row)
+    {
+      const std::complex<double> row_phase =
+          row < static_cast<std::size_t>(even_dimension)
+              ? std::complex<double>{1., 0.}
+              : std::complex<double>{0., 1.};
+      for (std::size_t col = row; col < operators.size(); ++col)
+      {
+        const std::complex<double> col_phase =
+            col < static_cast<std::size_t>(even_dimension)
+                ? std::complex<double>{1., 0.}
+                : std::complex<double>{0., 1.};
+        const auto sector_prefactor = std::conj(row_phase) * col_phase;
+        for (int pos_y = 0; pos_y < lattice_.Ly_; ++pos_y)
+          for (int pos_x = 0; pos_x < lattice_.Lx_; ++pos_x)
+          {
+            std::map<std::string, std::complex<double>> entry;
+            const auto &reduced = lattice_.get_energy_shell_entry(
+                operators[row], operators[col], pos_x, pos_y);
+            for (const auto &[label, term] : reduced.get_terms())
+            {
+              (void)label;
+              const auto relation = lattice_.TI_map_.find(
+                  key_dir_pos(term.get_op()));
+              if (relation == lattice_.TI_map_.end())
+                throw std::logic_error(
+                    "missing energy-shell TI-map entry: " +
+                    print_op(term.get_op()));
+              const auto moment = op_key_label(relation->second.first);
+              if (moment != "0")
+                entry[moment] += term.get_coeff() * relation->second.second;
+            }
+
+            for (int momentum_y = 0; momentum_y < lattice_.Ly_; ++momentum_y)
+              for (int momentum_x = 0; momentum_x < lattice_.Lx_; ++momentum_x)
+              {
+                const int dim = energy_shell_block_shifts
+                    [momentum_x][momentum_y];
+                const int shift_initial =
+                    sign_sector_ == 0 && momentum_x == 0 && momentum_y == 0
+                        ? 1 : 0;
+                const auto fourier = FTx_(pos_x, momentum_x) *
+                                     FTy_(pos_y, momentum_y);
+                for (const auto &[moment, coefficient] : entry)
+                {
+                  const auto total = coefficient * sector_prefactor * fourier;
+                  auto &cell = energy_shell_As[moment][sign_sector_]
+                                                [momentum_x][momentum_y];
+                  const double re = 0.5 * total.real();
+                  if (std::abs(re) > 1e-9)
+                  {
+                    cell.add_values({static_cast<int>(row) + shift_initial,
+                                     static_cast<int>(col) + shift_initial}, re);
+                    cell.add_values({static_cast<int>(row) + dim + shift_initial,
+                                     static_cast<int>(col) + dim + shift_initial}, re);
+                    if (row != col)
+                    {
+                      cell.add_values({static_cast<int>(col) + shift_initial,
+                                       static_cast<int>(row) + shift_initial}, re);
+                      cell.add_values({static_cast<int>(col) + dim + shift_initial,
+                                       static_cast<int>(row) + dim + shift_initial}, re);
+                    }
+                  }
+                  const double im = 0.5 * total.imag();
+                  if (std::abs(im) > 1e-9)
+                  {
+                    cell.add_values({static_cast<int>(row) + shift_initial,
+                                     static_cast<int>(col) + dim + shift_initial}, -im);
+                    cell.add_values({static_cast<int>(col) + shift_initial,
+                                     static_cast<int>(row) + dim + shift_initial}, im);
+                    if (row != col)
+                    {
+                      cell.add_values({static_cast<int>(row) + dim + shift_initial,
+                                       static_cast<int>(col) + shift_initial}, im);
+                      cell.add_values({static_cast<int>(col) + dim + shift_initial,
+                                       static_cast<int>(row) + shift_initial}, -im);
+                    }
+                  }
+                }
+              }
+          }
+      }
+      lattice_.energy_shell_entry_cache_.clear();
+      lattice_.clear_caches();
+    }
+  }
+
+  void generate_energy_shell_moment_block(
+      std::map<std::string, symmetry_sector> &shell_moment_As)
+  {
+    const int even_dimension = static_cast<int>(
+        lattice_.energy_shell_states_[sign_sector_][0].size());
+    auto operators = lattice_.energy_shell_states_[sign_sector_][0];
+    operators.insert(operators.end(),
+        lattice_.energy_shell_states_[sign_sector_][1].begin(),
+        lattice_.energy_shell_states_[sign_sector_][1].end());
+    if (sign_sector_ == 0)
+    {
+      const int dim = energy_shell_block_shifts[0][0];
+      auto &identity = shell_moment_As["1"][sign_sector_][0][0];
+      identity.add_values({0, 0}, 0.5);
+      identity.add_values({dim, dim}, 0.5);
+      const double scale = 0.5 * std::sqrt(lattice_.Lx_ * lattice_.Ly_);
+      for (std::size_t index = 0; index < operators.size(); ++index)
+      {
+        auto [normal_phase, normal] =
+            lattice_.get_form_of_TI_map(operators[index]);
+        const auto relation = lattice_.TI_map_.at(key_dir_pos(normal));
+        const auto moment = op_key_label(relation.first);
+        if (moment == "0")
+          continue;
+        const auto basis_phase =
+            index < static_cast<std::size_t>(even_dimension)
+                ? std::complex<double>{1., 0.}
+                : std::complex<double>{0., 1.};
+        const auto coefficient = normal_phase * relation.second *
+                                 basis_phase * scale;
+        const int column = static_cast<int>(index) + 1;
+        auto &cell = shell_moment_As[moment][sign_sector_][0][0];
+        const double re = coefficient.real();
+        const double im = coefficient.imag();
+        if (std::abs(re) > 1e-9)
+        {
+          cell.add_values({0, column}, re);
+          cell.add_values({column, 0}, re);
+          cell.add_values({dim, column + dim}, re);
+          cell.add_values({column + dim, dim}, re);
+        }
+        if (std::abs(im) > 1e-9)
+        {
+          cell.add_values({0, column + dim}, -im);
+          cell.add_values({column + dim, 0}, -im);
+          cell.add_values({dim, column}, im);
+          cell.add_values({column, dim}, im);
+        }
+      }
+    }
+    for (std::size_t row = 0; row < operators.size(); ++row)
+    {
+      const std::complex<double> row_phase =
+          row < static_cast<std::size_t>(even_dimension)
+              ? std::complex<double>{1., 0.}
+              : std::complex<double>{0., 1.};
+      for (std::size_t col = row; col < operators.size(); ++col)
+      {
+        const std::complex<double> col_phase =
+            col < static_cast<std::size_t>(even_dimension)
+                ? std::complex<double>{1., 0.}
+                : std::complex<double>{0., 1.};
+        const auto sector_prefactor = std::conj(row_phase) * col_phase;
+        for (int pos_y = 0; pos_y < lattice_.Ly_; ++pos_y)
+          for (int pos_x = 0; pos_x < lattice_.Lx_; ++pos_x)
+          {
+            const auto reduced = lattice_.generate_G_element_sos_double(
+                operators[row], operators[col], pos_x, pos_y);
+            if (reduced.op_ == "0")
+              continue;
+            for (int momentum_y = 0; momentum_y < lattice_.Ly_; ++momentum_y)
+              for (int momentum_x = 0; momentum_x < lattice_.Lx_; ++momentum_x)
+              {
+                const int dim = energy_shell_block_shifts
+                    [momentum_x][momentum_y];
+                const int shift_initial =
+                    sign_sector_ == 0 && momentum_x == 0 && momentum_y == 0
+                        ? 1 : 0;
+                const auto total = reduced.prefac_ * sector_prefactor *
+                    FTx_(pos_x, momentum_x) * FTy_(pos_y, momentum_y);
+                auto &cell = shell_moment_As[reduced.op_][sign_sector_]
+                                             [momentum_x][momentum_y];
+                const double re = 0.5 * total.real();
+                if (std::abs(re) > 1e-9)
+                {
+                  cell.add_values({static_cast<int>(row) + shift_initial,
+                                   static_cast<int>(col) + shift_initial}, re);
+                  cell.add_values({static_cast<int>(row) + dim + shift_initial,
+                                   static_cast<int>(col) + dim + shift_initial}, re);
+                  if (row != col)
+                  {
+                    cell.add_values({static_cast<int>(col) + shift_initial,
+                                     static_cast<int>(row) + shift_initial}, re);
+                    cell.add_values({static_cast<int>(col) + dim + shift_initial,
+                                     static_cast<int>(row) + dim + shift_initial}, re);
+                  }
+                }
+                const double im = 0.5 * total.imag();
+                if (std::abs(im) > 1e-9)
+                {
+                  cell.add_values({static_cast<int>(row) + shift_initial,
+                                   static_cast<int>(col) + dim + shift_initial}, -im);
+                  cell.add_values({static_cast<int>(col) + shift_initial,
+                                   static_cast<int>(row) + dim + shift_initial}, im);
+                  if (row != col)
+                  {
+                    cell.add_values({static_cast<int>(row) + dim + shift_initial,
+                                     static_cast<int>(col) + shift_initial}, im);
+                    cell.add_values({static_cast<int>(col) + dim + shift_initial,
+                                     static_cast<int>(row) + shift_initial}, -im);
+                  }
+                }
+              }
+          }
+      }
+    }
+  }
 };
 template <typename Lattice>
 class momentum_basis_double
@@ -418,17 +721,23 @@ public:
   // contains the matrices As, for each sign symmetrye we have LxL blocks
   std::map<std::string, symmetry_sector> As_;
 	std::map<std::string, symmetry_sector> state_optimality_As_;
+	std::map<std::string, symmetry_sector> energy_shell_As_;
+	std::map<std::string, symmetry_sector> energy_shell_moment_As_;
   // for the reduced density matrix
   std::map<rdm_operator, std::vector<std::map<std::string, Matrix::t>>> sigmas_;
   Matrix::t Psp;
+  std::vector<std::vector<double>> linear_constraint_rows_;
   int nr_of_linear_constraints{0};
   bool U1=false;
 	bool enable_state_optimality_conditions_{false};
+	bool enable_energy_shell_conditions_{false};
 
   momentum_basis_double(Lattice &lattice, Model::t M, rdms_struct rdms,
-						bool U1, bool enable_state_optimality_conditions)
+						bool U1, bool enable_state_optimality_conditions,
+						bool enable_energy_shell_conditions = false)
 		: lattice_(lattice), M_(M), U1(U1),
-		  enable_state_optimality_conditions_(enable_state_optimality_conditions)
+		  enable_state_optimality_conditions_(enable_state_optimality_conditions),
+		  enable_energy_shell_conditions_(enable_energy_shell_conditions)
   {
     FTx_ = Eigen::MatrixXcd(lattice_.Lx_, lattice_.Lx_);
     for (int i = 0; i < lattice_.Lx_; i++)
@@ -464,23 +773,46 @@ public:
       As_.insert({it->first, symmetry_sector()});
 		if (enable_state_optimality_conditions_)
 		  state_optimality_As_.insert({it->first, symmetry_sector()});
+		if (enable_energy_shell_conditions_)
+		{
+		  energy_shell_As_.insert({it->first, symmetry_sector()});
+		  energy_shell_moment_As_.insert({it->first, symmetry_sector()});
+		}
       for (auto it_sign_sector = sectors_.begin(); it_sign_sector != sectors_.end(); ++it_sign_sector)
       {
         As_[it->first][it_sign_sector->first] = {};
 		if (enable_state_optimality_conditions_)
 		  state_optimality_As_[it->first][it_sign_sector->first] = {};
+		if (enable_energy_shell_conditions_)
+		{
+		  energy_shell_As_[it->first][it_sign_sector->first] = {};
+		  energy_shell_moment_As_[it->first][it_sign_sector->first] = {};
+		}
 
         for (int i = 0; i < lattice_.Lx_; i++)
         {
           As_[it->first][it_sign_sector->first].push_back({});
 		  if (enable_state_optimality_conditions_)
 			state_optimality_As_[it->first][it_sign_sector->first].push_back({});
+		  if (enable_energy_shell_conditions_)
+		  {
+			energy_shell_As_[it->first][it_sign_sector->first].push_back({});
+			energy_shell_moment_As_[it->first][it_sign_sector->first]
+				.push_back({});
+		  }
           for (int j = 0; j < lattice_.Ly_; j++)
           {
             As_[it->first][it_sign_sector->first][i].push_back(matrix_organizer());
 			if (enable_state_optimality_conditions_)
 			  state_optimality_As_[it->first][it_sign_sector->first][i]
 				  .push_back(matrix_organizer());
+			if (enable_energy_shell_conditions_)
+			{
+			  energy_shell_As_[it->first][it_sign_sector->first][i]
+				  .push_back(matrix_organizer());
+			  energy_shell_moment_As_[it->first][it_sign_sector->first][i]
+				  .push_back(matrix_organizer());
+			}
           }
         }
       }
@@ -491,6 +823,9 @@ public:
 	if (enable_state_optimality_conditions_)
 	  for (auto &sector : sectors_)
 		sector.second.initialize_state_optimality_block_shifts();
+	if (enable_energy_shell_conditions_)
+	  for (auto &sector : sectors_)
+		sector.second.initialize_energy_shell_block_shifts();
 
     std::cout << "Coefficient phase 1/2: ordinary moment blocks" << std::endl;
     for (auto it_2 = sectors_.begin(); it_2 != sectors_.end(); ++it_2)
@@ -519,6 +854,21 @@ public:
 	  for (auto &sector : sectors_)
 		sector.second.generate_state_optimality_block(state_optimality_As_);
 	  report_state_optimality_matrix_diagnostics();
+	}
+	if (enable_energy_shell_conditions_)
+	{
+	  std::cout << "Coefficient phase: energy-shell Hamiltonian blocks"
+				<< std::endl;
+	  for (auto &sector : sectors_)
+	  {
+		sector.second.generate_energy_shell_moment_block(
+			energy_shell_moment_As_);
+		sector.second.generate_energy_shell_block(energy_shell_As_);
+	  }
+	  report_coefficient_matrix_diagnostics(
+		  energy_shell_moment_As_, "energy-shell moment");
+	  report_coefficient_matrix_diagnostics(
+		  energy_shell_As_, "energy-shell Hamiltonian");
 	}
 
     return;
@@ -575,10 +925,46 @@ public:
 		throw std::logic_error(
 			"state-optimality coefficient matrix is not Hermitian");
 	}
+
+	void report_coefficient_matrix_diagnostics(
+		const std::map<std::string, symmetry_sector> &coefficients,
+		const std::string &name) const
+	{
+	  double largest_discrepancy = 0.;
+	  for (const auto &[moment, by_sector] : coefficients)
+	  {
+		(void)moment;
+		for (const auto &[sector, by_x] : by_sector)
+		{
+		  (void)sector;
+		  for (const auto &by_y : by_x)
+			for (const auto &matrix : by_y)
+			{
+			  std::map<int_pair, double> values;
+			  for (std::size_t index = 0;
+				   index < matrix.matrix_positions.size(); ++index)
+				values[matrix.matrix_positions[index]] +=
+					matrix.matrix_values[index];
+			  for (const auto &[position, value] : values)
+			  {
+				const auto transposed = values.find(
+					{position.second, position.first});
+				largest_discrepancy = std::max(
+					largest_discrepancy,
+					std::abs(value - (transposed == values.end()
+						? 0. : transposed->second)));
+			  }
+			}
+		}
+	  }
+	  if (largest_discrepancy > 1e-7)
+		throw std::logic_error(name + " coefficient matrix is not Hermitian");
+	}
   void initialize_all_maps(rdms_struct rdms)
   {
 		this->lattice_.generate_TI_map_double(
-			enable_state_optimality_conditions_);
+			enable_state_optimality_conditions_,
+			enable_energy_shell_conditions_);
     if (rdms.size() > 0)
     {
 
@@ -614,7 +1000,6 @@ public:
   }
   void set_linear_constraints_vec(std::set<std::vector<double>> linear_constraints)
   {
-    std::cout<< "start "<<nr_of_linear_constraints<<std::endl;
     if(nr_of_linear_constraints<1)
     {
       nr_of_linear_constraints=linear_constraints.size();
@@ -629,14 +1014,15 @@ public:
   
   const int m = static_cast<int>(lattice_.variable_map_.size());
 const int n = nr_of_linear_constraints;
-std::cout<< "m,n="<<m<<","<<n<<std::endl;
 // std::vector<double> flat(m * n, 0.0);
   std::vector<int> rows;
   std::vector<int> cols;
   std::vector<double> vals;
 int i=0;
 for(auto it=linear_constraints.begin(); it!=linear_constraints.end(); ++it)
-  {  for (int j = 0; j < m; ++j)
+  {
+    linear_constraint_rows_.push_back(*it);
+    for (int j = 0; j < m; ++j)
   {
         // flat[j * n + i] =(*it)[j];
         double v =(*it)[j];
@@ -650,14 +1036,12 @@ for(auto it=linear_constraints.begin(); it!=linear_constraints.end(); ++it)
   }
   i++;
 }
-std::cout<<"end "<<std::endl;
 Psp=Matrix::t(Matrix::sparse(
         m,
         n,
         monty::new_array_ptr<int>(rows),
         monty::new_array_ptr<int>(cols),
         monty::new_array_ptr<double>(vals)));
-        std::cout<<"mape P "<<std::endl;
 //P->setValue(monty::new_array_ptr<double>(flat));
 // Eigen::SparseMatrix<double> A(m, n);
 
@@ -717,9 +1101,11 @@ public:
   Variable::t y_;
   momentum_symmetry_solver_dual_double(
 		Lattice &lattice, Model::t M, rdms_struct rdms, bool U1 = false,
-		bool enable_state_optimality_conditions = false)
+		bool enable_state_optimality_conditions = false,
+		bool enable_energy_shell_conditions = false)
 		: momentum_basis_double<Lattice>(
-			  lattice, M, rdms, U1, enable_state_optimality_conditions)
+			  lattice, M, rdms, U1, enable_state_optimality_conditions,
+			  enable_energy_shell_conditions)
   {
     y_ = this->M_->variable("T", this->lattice_.variable_map_.size());
     this->M_->constraint(y_, Domain::lessThan(1.0));
@@ -821,13 +1207,8 @@ public:
     {
       for(auto& elements: psd_mat.second)
       {
-    for (auto& state : elements)
-    {
-  
-
-      Expression::t ee = Expr::constTerm(state.second["1"]);
-      // matrices[0]
-      for (auto op_string : state.second)
+      Expression::t ee = Expr::constTerm(elements.at("1"));
+      for (auto op_string : elements)
       {
         if (op_string.first != "1")
         {
@@ -838,26 +1219,17 @@ public:
       this->M_->constraint(ee, Domain::inPSDCone());
     }
   }
-}
     std::cout << "Finished density matrices " << std::endl;
 
     if (this->nr_of_linear_constraints > 0)
 {
-    auto vals = this->Psp->getValue();
-    auto shape = this->Psp->getShape();
-    const int m = (*shape)[0];
-    const int n = (*shape)[1];
-    std::cout << "adding linear constrains " << n << std::endl;
+    const int n = static_cast<int>(this->linear_constraint_rows_.size());
 
     for (int i = 0; i < n; ++i)
     {
-        // extract column i as a std::vector
-        std::vector<double> col(m);
-        for (int j = 0; j < m; ++j)
-            col[j] = (*vals)[j * n + i];
-
         this->M_->constraint(
-            Expr::dot(monty::new_array_ptr<double>(col), y_),
+            Expr::dot(monty::new_array_ptr<double>(
+                          this->linear_constraint_rows_[i]), y_),
             Domain::equalsTo(0.0));
     }
     }

@@ -3,8 +3,10 @@
 #include <iostream>
 #include <iomanip>
 #include <cmath>
+#include <stdexcept>
 #include "fusion.h"
 #include "spins.hpp"
+#include "operator_operations.hpp"
 #include <unordered_map>
 #include <Eigen/Dense>
 #include "symmetries.hpp"
@@ -12,12 +14,89 @@ using namespace mosek::fusion;
 using namespace monty;
 using string_pair = std::pair<std::string, std::string>;
 
+// Full periodic Hamiltonians used when an operator-valued Hamiltonian is
+// required (for example by localizing matrices or exact diagonalization).
+// The existing define_*_sos functions below remain the intensive objective
+// builders used by ground-state calculations.
+inline SumOfOperators build_periodic_tfi_1d_operator(
+      int L, double J, double h)
+{
+      if (L < 2)
+            throw std::invalid_argument("periodic TFI requires L >= 2");
+      SumOfOperators hamiltonian;
+      const std::vector<int> offset{1, L};
+      for (int site = 0; site < L; ++site)
+      {
+            const int next = (site + 1) % L;
+            hamiltonian.insert(operator_and_coeff(
+                  J, {spin_op("z", {0, site}, offset),
+                      spin_op("z", {0, next}, offset)}));
+            hamiltonian.insert(operator_and_coeff(
+                  h, {spin_op("x", {0, site}, offset)}));
+      }
+      return hamiltonian;
+}
+
+inline SumOfOperators build_periodic_xxz_1d_operator(
+      int L, double J, double Delta)
+{
+      if (L < 2)
+            throw std::invalid_argument("periodic XXZ chain requires L >= 2");
+      SumOfOperators hamiltonian;
+      const std::vector<int> offset{1, L};
+      for (int site = 0; site < L; ++site)
+      {
+            const int next = (site + 1) % L;
+            for (const auto &direction : {"x", "y", "z"})
+            {
+                  const double coupling =
+                        std::string(direction) == "z" ? Delta : J;
+                  hamiltonian.insert(operator_and_coeff(
+                        coupling / 4.,
+                        {spin_op(direction, {0, site}, offset),
+                         spin_op(direction, {0, next}, offset)}));
+            }
+      }
+      return hamiltonian;
+}
+
+inline SumOfOperators build_periodic_xxz_2d_operator(
+      int Lx, int Ly, double J, double Delta)
+{
+      if (Lx < 2 || Ly < 2)
+            throw std::invalid_argument(
+                  "periodic 2D XXZ requires Lx,Ly >= 2");
+      SumOfOperators hamiltonian;
+      const std::vector<int> offset{Lx, Ly};
+      for (int x = 0; x < Lx; ++x)
+            for (int y = 0; y < Ly; ++y)
+            {
+                  const std::vector<int> site{x, y};
+                  const std::vector<int> right{(x + 1) % Lx, y};
+                  const std::vector<int> up{x, (y + 1) % Ly};
+                  for (const auto &direction : {"x", "y", "z"})
+                  {
+                        const double coupling =
+                              std::string(direction) == "z" ? Delta : J;
+                        for (const auto &neighbor : {right, up})
+                              hamiltonian.insert(operator_and_coeff(
+                                    coupling / 4.,
+                                    {spin_op(direction, site, offset),
+                                     spin_op(direction, neighbor, offset)}));
+                  }
+            }
+      return hamiltonian;
+}
+
 // file with spin hamiltonians for translation invariant system
 
 // HAMILTONIANS WHEN USING TRANSLATION SYMMETRY
 // NOTE: all are of the form vec{S_i}vec{S_j}
 template<typename Lattice>
-std::vector<double> define_correlation_function_sos( Lattice lattice, std::pair<std::string, std::string> dirs, std::pair<std::vector<int>, std::vector<int>> pos)
+std::vector<double> define_correlation_function_sos(
+      const Lattice &lattice,
+      const std::pair<std::string, std::string> &dirs,
+      const std::pair<std::vector<int>, std::vector<int>> &pos)
 {
 
       std::vector<double> vals(lattice.variable_map_.size(), 0);
@@ -333,7 +412,8 @@ std::vector<double> define_TFI_1d_sos(std::map<std::string, int> refs, Lattice l
       return vals;
 }
 template<typename Lattice>
-std::vector<double> define_magnetization_sos(Lattice lattice, std::string term)
+std::vector<double> define_magnetization_sos(
+      const Lattice &lattice, const std::string &term)
 {
      
       std::vector<double> vals(lattice.variable_map_.size(), 0);

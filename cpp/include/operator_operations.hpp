@@ -4,7 +4,19 @@
 #include <iostream>
 #include <iomanip>
 #include <set>
+#include <stdexcept>
 #include "spins.hpp"
+
+using sparse_linear_constraint = std::vector<std::pair<int, double>>;
+using sparse_linear_constraints = std::set<sparse_linear_constraint>;
+
+enum class stationarity_level
+{
+    none,
+    basis,
+    pairwise
+};
+
 class operator_and_coeff
 {
     std::complex<double> coeff_;
@@ -178,8 +190,43 @@ SumOfOperators build_state_optimality_entry_from_anticommuting_terms(
     return result;
 }
 
+// Build the right Hamiltonian insertion implied by
+// (H-E)rho >= 0 for a stationary state:
+//   sum_h h_h X_left^dagger X_right P_h.
+// All Pauli phases and cancellations are handled by the same normal-form
+// routine used by the ordinary moment matrix.
+SumOfOperators build_hamiltonian_insertion_entry(
+    const op_vec &left, const op_vec &right,
+    const SumOfOperators &hamiltonian)
+{
+    SumOfOperators result;
+    const auto left_dagger = dagger_operator(left);
+    for (const auto &[label, hamiltonian_term] : hamiltonian.get_terms())
+    {
+        (void)label;
+        op_vec product = left_dagger;
+        product.insert(product.end(), right.begin(), right.end());
+        const auto h = hamiltonian_term.get_op();
+        product.insert(product.end(), h.begin(), h.end());
+        auto [phase, normal_form] = get_normal_form(std::move(product));
+        const auto coefficient = hamiltonian_term.get_coeff() * phase;
+        if (std::abs(coefficient) > 1e-12)
+            result.insert(operator_and_coeff(coefficient,
+                                             std::move(normal_form)));
+    }
+
+    std::vector<std::string> cancelled_terms;
+    for (const auto &[label, term] : result.get_terms())
+        if (std::abs(term.get_coeff()) <= 1e-12)
+            cancelled_terms.push_back(label);
+    for (const auto &label : cancelled_terms)
+        result.erase(label);
+    return result;
+}
+
 template<typename LattceType>
-std::vector<std::vector<double>> convert_linear_constraints(LattceType& lattice, std::vector<SumOfOperators>& elements)
+std::vector<std::vector<double>> convert_linear_constraints(
+    LattceType& lattice, const std::vector<SumOfOperators>& elements)
 {
     std::vector<std::vector<double>> results;
     for(int i=0; i<elements.size(); i++)
@@ -188,10 +235,17 @@ std::vector<std::vector<double>> convert_linear_constraints(LattceType& lattice,
             std::vector<double> imag_part(lattice.variable_map_.size(), 0);
             bool include_imag=false;
             bool include_real=false;
-        for(auto& term :elements[i].get_terms() )
+        for(const auto& term :elements[i].get_terms() )
         {
-            
-            auto [key, coeff_map] = lattice.TI_map_.at(key_dir_pos(term.second.get_op()));
+            const auto relation = lattice.TI_map_.find(
+                key_dir_pos(term.second.get_op()));
+            if (relation == lattice.TI_map_.end())
+                throw std::logic_error(
+                    "linear constraint contains an unregistered moment: " +
+                    print_op(term.second.get_op()));
+            auto [key, coeff_map] = relation->second;
+            if (is_zero_key(key))
+                continue;
             auto el = lattice.variable_map_.at(op_key_label(key));
             std::complex<double> total_coeff=coeff_map*term.second.get_coeff();
             if(std::abs(total_coeff.real())>1e-9)
@@ -203,7 +257,7 @@ std::vector<std::vector<double>> convert_linear_constraints(LattceType& lattice,
             {
 
                 imag_part[el]+=total_coeff.imag();
-                include_real=true;
+                include_imag=true;
             }
          
 
@@ -219,7 +273,8 @@ std::vector<std::vector<double>> convert_linear_constraints(LattceType& lattice,
     }
 return results;
 }
-SumOfOperators multiply_two_ops(SumOfOperators &A, SumOfOperators &B)
+SumOfOperators multiply_two_ops(const SumOfOperators &A,
+                                const SumOfOperators &B)
 {
     SumOfOperators res;
 
@@ -279,7 +334,8 @@ SumOfOperators multiply_two_ops(SumOfOperators &A, SumOfOperators &B)
 //     return A_B;
 // }
 
-SumOfOperators compute_commutator(SumOfOperators &A, SumOfOperators &B)
+SumOfOperators compute_commutator(const SumOfOperators &A,
+                                  const SumOfOperators &B)
 {
     // return [A,B]
     SumOfOperators result;

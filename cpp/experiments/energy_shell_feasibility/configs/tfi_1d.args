@@ -1,0 +1,1 @@
+--model tfi1d --dimension 1 --L 4 --boundary periodic --E-low -2 --E-up -1 --moment-level 2 --shell-level 1 --stationarity-level basis --J -1 --field -0.7

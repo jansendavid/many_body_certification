@@ -164,6 +164,9 @@ public:
 	Basis states_;
 	Basis state_optimality_states_;
 	int state_optimality_basis_degree_{3};
+	Basis energy_shell_states_;
+	int energy_shell_basis_degree_{0};
+	stationarity_level energy_shell_stationarity_{stationarity_level::basis};
 	// vector in which all elements found while looking for translation invariance will be added and flushed (reset ) once an element is added
 	std::vector<op_vec> flush_vector;
 
@@ -171,6 +174,7 @@ public:
 	bool square_;
 	std::set<op_vec> extra_states_;
 	std::optional<SumOfOperators> state_optimality_hamiltonian_;
+	std::optional<SumOfOperators> energy_shell_hamiltonian_;
 	std::vector<int> offset_vec_;
 
 	struct StateOptimalityEntryKey
@@ -208,6 +212,9 @@ public:
 	std::unordered_map<StateOptimalityEntryKey, SumOfOperators,
 					   StateOptimalityEntryKeyHash>
 		state_optimality_entry_cache_;
+	std::unordered_map<StateOptimalityEntryKey, SumOfOperators,
+					   StateOptimalityEntryKeyHash>
+		energy_shell_entry_cache_;
 
 	// Fast TI construction.  The old check/flush routines below are retained as
 	// reference helpers, but generate_TI_map[_double]() now uses these compact
@@ -600,15 +607,26 @@ public:
 			  std::string permuts = "xyz", std::string signsym = "xyz",
 			  std::set<op_vec> extra_states = {},
 			  std::optional<SumOfOperators> state_optimality_hamiltonian = std::nullopt,
-			  int state_optimality_basis_degree = 3)
+			  int state_optimality_basis_degree = 3,
+			  std::optional<SumOfOperators> energy_shell_hamiltonian = std::nullopt,
+			  int energy_shell_basis_degree = 0,
+			  stationarity_level energy_shell_stationarity =
+				  stationarity_level::basis)
 		: LatticeBase(Lx, Ly), permuts_(permuts), signsym_(signsym),
 		  states_(states),
 		  state_optimality_states_(filter_state_optimality_states(
 			  states, state_optimality_basis_degree)),
 		  state_optimality_basis_degree_(state_optimality_basis_degree),
+		  energy_shell_states_(filter_state_optimality_states(
+			  states, energy_shell_basis_degree > 0
+				  ? energy_shell_basis_degree : state_optimality_basis_degree)),
+		  energy_shell_basis_degree_(energy_shell_basis_degree > 0
+			  ? energy_shell_basis_degree : state_optimality_basis_degree),
+		  energy_shell_stationarity_(energy_shell_stationarity),
 		  bilayer_(bilayer), square_(square),
 		  extra_states_(extra_states),
 		  state_optimality_hamiltonian_(std::move(state_optimality_hamiltonian)),
+		  energy_shell_hamiltonian_(std::move(energy_shell_hamiltonian)),
 		  offset_vec_(extract_offset_vec(states))
 	{
 		// assert(Lx == Ly);
@@ -961,6 +979,85 @@ public:
 		return state_optimality_entry_cache_
 			.emplace(std::move(key), std::move(entry)).first->second;
 	}
+
+	const SumOfOperators &get_energy_shell_entry(
+		const op_vec &left, const op_vec &right, int dx, int dy)
+	{
+		if (!energy_shell_hamiltonian_)
+			throw std::logic_error(
+				"energy-shell entry requested without a Hamiltonian");
+		StateOptimalityEntryKey key{
+			key_dir_pos(left), key_dir_pos(right), dx, dy};
+		const auto cached = energy_shell_entry_cache_.find(key);
+		if (cached != energy_shell_entry_cache_.end())
+			return cached->second;
+
+		op_vec translated_right;
+		translated_right.reserve(right.size());
+		append_translated_fast(translated_right, right, dx, dy);
+		auto entry = build_hamiltonian_insertion_entry(
+			left, translated_right, *energy_shell_hamiltonian_);
+		return energy_shell_entry_cache_
+			.emplace(std::move(key), std::move(entry)).first->second;
+	}
+
+	void register_operator_sum(const SumOfOperators &sum, const char *source)
+	{
+		for (const auto &[label, term] : sum.get_terms())
+		{
+			(void)label;
+			process_fast_orbit_candidate(term.get_op(), source, false);
+		}
+	}
+
+	void register_energy_shell_stationarity()
+	{
+		if (!energy_shell_hamiltonian_ ||
+			energy_shell_stationarity_ == stationarity_level::none)
+			return;
+
+		const auto register_commutator = [&](const op_vec &op) {
+			SumOfOperators observable;
+			observable.insert(operator_and_coeff({1., 0.}, op));
+			auto commutator = compute_commutator(
+				*energy_shell_hamiltonian_, observable);
+			register_operator_sum(commutator, "energy-shell stationarity");
+		};
+
+		if (energy_shell_stationarity_ == stationarity_level::basis)
+		{
+			for (const auto &sector : states_)
+				for (const auto &subsector : sector.second)
+					for (const auto &op : subsector.second)
+						register_commutator(op);
+			return;
+		}
+
+		for (const auto &sector : energy_shell_states_)
+		{
+			std::vector<op_vec> operators;
+			for (const auto &subsector : sector.second)
+				operators.insert(operators.end(), subsector.second.begin(),
+							 subsector.second.end());
+			for (const auto &left : operators)
+				for (const auto &right : operators)
+					for (int dx = 0; dx < Lx_; ++dx)
+						for (int dy = 0; dy < Ly_; ++dy)
+						{
+							op_vec product = dagger_operator(left);
+							append_translated_fast(product, right, dx, dy);
+							auto [phase, normal] = get_normal_form(
+								std::move(product));
+							SumOfOperators observable;
+							observable.insert(operator_and_coeff(phase,
+								std::move(normal)));
+							auto commutator = compute_commutator(
+								*energy_shell_hamiltonian_, observable);
+							register_operator_sum(
+								commutator, "pairwise energy-shell stationarity");
+						}
+		}
+	}
 	bool see_if_state_exists(op_vec spin_op)
 	{
 		flush_vector.clear();
@@ -1045,7 +1142,7 @@ public:
 									   left_dagger.end());
 						append_translated_fast(product, right, dx, dy);
 						process_fast_orbit_candidate(product,
-											 "double moment product", true);
+										 "double moment product", false);
 					}
 			clear_caches();
 		}
@@ -1082,12 +1179,48 @@ public:
 		}
 		return;
 	}
-	void generate_TI_map_double(bool enable_state_optimality_conditions = false)
+	void generate_TI_map_energy_shell_double()
+	{
+		if (!energy_shell_hamiltonian_)
+			return;
+		energy_shell_entry_cache_.clear();
+		register_operator_sum(
+			get_energy_shell_entry({}, {}, 0, 0),
+			"energy-shell identity Hamiltonian insertion");
+		for (auto &sector : energy_shell_states_)
+		{
+			std::vector<op_vec> operators;
+			for (auto &subsector : sector.second)
+				operators.insert(operators.end(), subsector.second.begin(),
+							 subsector.second.end());
+			for (const auto &left : operators)
+			{
+				register_operator_sum(
+					get_energy_shell_entry({}, left, 0, 0),
+					"energy-shell identity-row insertion");
+				for (const auto &right : operators)
+					for (int dx = 0; dx < Lx_; ++dx)
+						for (int dy = 0; dy < Ly_; ++dy)
+						{
+							const auto &entry = get_energy_shell_entry(
+								left, right, dx, dy);
+							register_operator_sum(
+								entry, "energy-shell Hamiltonian insertion");
+						}
+			}
+		}
+		register_energy_shell_stationarity();
+	}
+
+	void generate_TI_map_double(
+		bool enable_state_optimality_conditions = false,
+		bool enable_energy_shell_conditions = false)
 	{
 		fast_orbit_cache_.clear();
 		fast_forced_zero_representatives_.clear();
 		state_optimality_anticommuting_terms_cache_.clear();
 		state_optimality_entry_cache_.clear();
+		energy_shell_entry_cache_.clear();
 		insert_fast_relation(op_key_identity(), op_key_identity(), 1.0,
 						 "identity base relation");
 		insert_fast_relation(op_key_zero(), op_key_zero(), 1.0,
@@ -1114,8 +1247,10 @@ public:
 					sector.second.at(1), sector.second.at(0));
 			}
 		}
+		if (enable_energy_shell_conditions)
+			generate_TI_map_energy_shell_double();
 		for (const auto &state : extra_states_)
-			process_fast_orbit_candidate(state, "extra double observable", true);
+			process_fast_orbit_candidate(state, "extra double observable", false);
 		apply_fast_forced_zeros();
 		return;
 	}
@@ -1167,74 +1302,7 @@ public:
 		sigma_map.insert({"y", pauliY});
 		sigma_map.insert({"z", pauliZ});
 
-		auto dirs = std::vector<std::string>{"1", "x", "y", "z"};
-		std::set<std::string> tots;
-
-		for (auto d1 : dirs)
-		{
-
-			if (degree == 1)
-			{
-				tots.insert(d1);
-				continue;
-			}
-			for (auto d2 : dirs)
-			{
-				if (degree == 2)
-				{
-					tots.insert(d1 + d2);
-					continue;
-				}
-				for (auto d3 : dirs)
-				{
-					if (degree == 3)
-					{
-						tots.insert(d1 + d2 + d3);
-						continue;
-					}
-					for (auto d4 : dirs)
-					{
-						if (degree == 4)
-						{
-							tots.insert(d1 + d2 + d3 + d4);
-							continue;
-						}
-						for (auto d5 : dirs)
-						{
-							if (degree == 5)
-							{
-								tots.insert(d1 + d2 + d3 + d4 + d5);
-								continue;
-							}
-							for (auto d6 : dirs)
-							{
-								if (degree == 6)
-								{
-									tots.insert(d1 + d2 + d3 + d4 + d5 + d6);
-									continue;
-								}
-								for (auto d7 : dirs)
-								{
-									if (degree == 7)
-									{
-										tots.insert(d1 + d2 + d3 + d4 + d5 + d6 + d7);
-										continue;
-									}
-									for (auto d8 : dirs)
-									{
-										if (degree == 8)
-										{
-											tots.insert(d1 + d2 + d3 + d4 + d5 + d6 + d7 + d8);
-											continue;
-										}
-									}
-								}
-							}
-						}
-					}
-				}
-			}
-		}
+		const auto tots = enumerate_pauli_words(degree);
 		int dim = std::pow(2, degree);
 
 		std::vector<Expression::t> matrices;

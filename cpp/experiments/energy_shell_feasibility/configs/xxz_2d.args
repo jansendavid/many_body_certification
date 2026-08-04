@@ -1,0 +1,1 @@
+--model xxz2d --dimension 2 --Lx 2 --Ly 2 --boundary periodic --E-low -2 --E-up -1 --moment-level 2 --shell-level 1 --stationarity-level basis --J 1 --Delta 1
