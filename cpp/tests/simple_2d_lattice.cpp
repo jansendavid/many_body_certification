@@ -16,8 +16,8 @@
 using namespace mosek::fusion;
 using namespace monty;
 int main()
-{ int Lx = 6;
-    int Ly = 6;
+{ int Lx = 4;
+    int Ly = 4;
 
    
  
@@ -109,6 +109,6 @@ for(auto b: states)
        i++;
      }
    }
-    // thord order -0.702827317
+    // thord order -0.702525725
     return 0;
 }

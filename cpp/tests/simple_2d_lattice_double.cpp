@@ -16,8 +16,8 @@
 using namespace mosek::fusion;
 using namespace monty;
 int main()
-{ int Lx = 6;
-    int Ly = 6;
+{ int Lx = 4;
+    int Ly = 4;
 
     
  

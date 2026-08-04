@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <utility>
 using cpx = std::complex<double>;
 
 class spin_op_parent
@@ -397,7 +398,7 @@ std::pair<cpx, op_vec> run_loop(op_vec op)
   return {pref, final_vec};
 }
 
-std::pair<cpx, op_vec> get_normal_form(op_vec op)
+std::pair<cpx, op_vec> get_normal_form_old(op_vec op)
 {
   if (op.size() < 1)
   {
@@ -442,6 +443,80 @@ std::pair<cpx, op_vec> get_normal_form(op_vec op)
     }
   }
   return std::pair<cpx, op_vec>{pref, new_list};
+}
+
+std::pair<cpx, op_vec> get_normal_form_fast(op_vec op)
+{
+  if (op.empty())
+    return {cpx(1.0, 0.0), {}};
+
+  // Operators on different sites commute. Stable sorting preserves the input
+  // multiplication order within each site, where Pauli phases matter.
+  std::stable_sort(op.begin(), op.end(),
+                   [](const spin_op &lhs, const spin_op &rhs)
+                   {
+                     return lhs.pos() < rhs.pos();
+                   });
+
+  op_vec normal_form;
+  normal_form.reserve(op.size());
+  unsigned phase_power = 0; // coefficient i^phase_power
+
+  std::size_t begin = 0;
+  while (begin < op.size())
+  {
+    const int position = op[begin].pos();
+    std::uint8_t accumulated_direction = 0; // identity
+    const spin_op *representative = nullptr;
+
+    std::size_t end = begin;
+    while (end < op.size() && op[end].pos() == position)
+    {
+      const std::uint8_t next_direction = op[end].dir_code();
+      if (accumulated_direction == 0)
+      {
+        accumulated_direction = next_direction;
+        representative = &op[end];
+      }
+      else if (accumulated_direction == next_direction)
+      {
+        accumulated_direction = 0;
+        representative = nullptr;
+      }
+      else
+      {
+        // XY = iZ, YZ = iX, ZX = iY. Reversing either product
+        // contributes -i. With X=1, Y=2, Z=3, XOR gives the result.
+        const bool positive_i =
+            (accumulated_direction == 1 && next_direction == 2) ||
+            (accumulated_direction == 2 && next_direction == 3) ||
+            (accumulated_direction == 3 && next_direction == 1);
+        phase_power = (phase_power + (positive_i ? 1u : 3u)) & 3u;
+        accumulated_direction ^= next_direction;
+      }
+      ++end;
+    }
+
+    if (accumulated_direction != 0)
+    {
+      static constexpr const char *directions[] = {"", "x", "y", "z"};
+      assert(representative != nullptr);
+      normal_form.push_back(spin_op(directions[accumulated_direction],
+                                    representative->get_site(),
+                                    representative->offset_));
+    }
+    begin = end;
+  }
+
+  static constexpr cpx phases[] = {
+      cpx(1.0, 0.0), cpx(0.0, 1.0),
+      cpx(-1.0, 0.0), cpx(0.0, -1.0)};
+  return {phases[phase_power], std::move(normal_form)};
+}
+
+std::pair<cpx, op_vec> get_normal_form(op_vec op)
+{
+  return get_normal_form_fast(std::move(op));
 }
 
 std::vector<std::pair<cpx, op_vec>> generate_all_terms(op_vec op, bool &unit_found)

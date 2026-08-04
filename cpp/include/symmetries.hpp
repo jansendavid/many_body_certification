@@ -128,11 +128,13 @@ for(int i=1; i<int(Ly/2); i++)
   {
     {rdm_operator newstate({{0, 0}, {0, 1}, {0, 2}});
     data.add_operator(newstate);
+
   }
 }
 if (dim >= 4)
 {
      {
+
        rdm_operator newstate({{0, 0}, {0, 1}, {0, 2}, {0, 3}});
      data.add_operator(newstate);
    }
@@ -298,6 +300,35 @@ T apply_group_trafo(const T &op, const Eigen::Matrix2i &mat, int L)
   }
 
   return vec;
+}
+
+// Return the identity and the spatial reflection of an operator on a 1D
+// periodic lattice embedded in the last two site coordinates.  The first
+// lattice coordinate has extent Lx and the second has extent Ly.
+template <typename T>
+std::vector<T> generate_all_1d_reflections(const T &op, int Lx, int Ly)
+{
+  assert((Lx == 1) != (Ly == 1));
+
+  std::vector<T> reflections;
+  reflections.reserve(2);
+  reflections.push_back(op);
+
+  T reflected;
+  reflected.reserve(op.size());
+  const int coordinate = Lx == 1 ? 1 : 2;
+  const int length = Lx == 1 ? Ly : Lx;
+
+  for (const auto &o : op)
+  {
+    auto site = o.get_site();
+    const int index = static_cast<int>(site.size()) - coordinate;
+    site[index] = (length - site[index]) % length;
+    reflected.emplace_back(o.get_dir(), std::move(site), o.offset_);
+  }
+
+  reflections.push_back(std::move(reflected));
+  return reflections;
 }
 
 // op_vec apply_group_trafo(op_vec op, Eigen::Matrix2i mat, int L)
