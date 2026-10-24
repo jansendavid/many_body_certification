@@ -96,6 +96,13 @@ simple_2d_lattice_double: tests/simple_2d_lattice_double.cpp
 simple_2d_lattice_state_optimality: tests/simple_2d_lattice_state_optimality.cpp
 	clang++ -std=c++11 -stdlib=libc++ tests/simple_2d_lattice_state_optimality.cpp -o bin/$@ -I$(MOSEK)/h/ -L$(MOSEK)/bin/ -Wl,-headerpad,128 -Wl,-rpath,$(MOSEK)/bin/ -Wl,-rpath,$(MOSEK)/bin/ -lmosek64 -lfusion64 $(CCFLAGS)  $(INC)
 
+.PHONY: regression_reference_values
+regression_reference_values: simple_spin_chain_1d_TI simple_spin_chain_1d_TI_double simple_2d_lattice_double simple_2d_lattice_state_optimality
+	DYLD_LIBRARY_PATH=$(MOSEK)/bin/ ./bin/simple_spin_chain_1d_TI
+	DYLD_LIBRARY_PATH=$(MOSEK)/bin/ ./bin/simple_spin_chain_1d_TI_double
+	DYLD_LIBRARY_PATH=$(MOSEK)/bin/ ./bin/simple_2d_lattice_double
+	DYLD_LIBRARY_PATH=$(MOSEK)/bin/ ./bin/simple_2d_lattice_state_optimality
+
 
 
 test: src/test.cpp

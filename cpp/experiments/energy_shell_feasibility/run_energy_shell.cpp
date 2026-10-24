@@ -1,4 +1,5 @@
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <sstream>
 
@@ -13,6 +14,7 @@ int main(int argc, char **argv)
     std::ostringstream solver_status;
     solver_status << result.solver_status;
     std::ostringstream row;
+    row << std::setprecision(17);
     row << "E_low,E_up,solver_status,interpretation,runtime_seconds,"
            "scalar_moments,ordinary_blocks,lower_blocks,upper_blocks,"
            "stationarity_constraints,primal_residual,dual_residual,message\n"

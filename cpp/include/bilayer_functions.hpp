@@ -316,7 +316,7 @@ rdms_struct get_rdms_bilayer(int Ly, int Lx, int dim, bool bilayer)
               set_with_vector.insert({m, a, b});
               if (set_with_vector.size() == 2)
               {
-                op_vec v0 = {spin_op(s, {n, i, j}, {layers, Ly, Lx}), spin_op(s, {m, a, b}, {layers, Lx, y})};
+                op_vec v0 = {spin_op(s, {n, i, j}, {layers, Ly, Lx}), spin_op(s, {m, a, b}, {layers, Ly, Lx})};
                 auto [coeff, nf] = get_normal_form(v0);
                 auto found = see_if_rdm_is_included(rdm_ops, nf, Ly, Lx, bilayer);
                 if (!found)
@@ -681,6 +681,53 @@ rdms_struct get_rdms_bilayer(int Ly, int Lx, int dim, bool bilayer)
   if (dim >= 8)
   {
     std::cout << "after eight " << data.size() << std::endl;
+  }
+
+  if (dim >= 9)
+  {
+    // A complete 3x3 spatial cluster in one fermion layer.  With U(1)
+    // RDMs this 2^9-dimensional density matrix is split into fixed local
+    // particle-number blocks, while the global particle number remains free.
+    add_bilayer_rdm_candidate(
+        data, rdm_ops,
+        {{0, 0, 0}, {0, 0, 1}, {0, 0, 2},
+         {0, 1, 0}, {0, 1, 1}, {0, 1, 2},
+         {0, 2, 0}, {0, 2, 1}, {0, 2, 2}},
+        Ly, Lx, layers, bilayer, s);
+    std::cout << "after nine " << data.size() << std::endl;
+  }
+
+  if (dim >= 10)
+  {
+    add_bilayer_rdm_candidate(
+        data, rdm_ops,
+        {{0, 0, 0}, {0, 0, 1}, {0, 0, 2},
+         {0, 1, 0}, {0, 1, 1}, {0, 1, 2},
+         {0, 2, 0}, {0, 2, 1}, {0, 2, 2}, {1, 0, 0}},
+        Ly, Lx, layers, bilayer, s);
+    std::cout << "after ten " << data.size() << std::endl;
+  }
+  if (dim >= 11)
+  {
+    add_bilayer_rdm_candidate(
+        data, rdm_ops,
+        {{0, 0, 0}, {0, 0, 1}, {0, 0, 2},
+         {0, 1, 0}, {0, 1, 1}, {0, 1, 2},
+         {0, 2, 0}, {0, 2, 1}, {0, 2, 2},
+         {1, 0, 0}, {1, 0, 1}},
+        Ly, Lx, layers, bilayer, s);
+    std::cout << "after eleven " << data.size() << std::endl;
+  }
+  if (dim >= 12)
+  {
+    add_bilayer_rdm_candidate(
+        data, rdm_ops,
+        {{0, 0, 0}, {0, 0, 1}, {0, 0, 2},
+         {0, 1, 0}, {0, 1, 1}, {0, 1, 2},
+         {0, 2, 0}, {0, 2, 1}, {0, 2, 2},
+         {1, 0, 0}, {1, 0, 1}, {1, 0, 2}},
+        Ly, Lx, layers, bilayer, s);
+    std::cout << "after twelve " << data.size() << std::endl;
   }
 
   std::cout << "total number of density operators= " << data.size() << std::endl;

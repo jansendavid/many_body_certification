@@ -1,4 +1,5 @@
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <sstream>
 #include <utility>
@@ -14,10 +15,16 @@ int main(int argc, char **argv)
     double stop = 0.;
     double delta = 0.;
     std::string intervals_file;
+    bool fresh_model_per_window = false;
     std::vector<std::string> filtered{argv[0]};
     for (int index = 1; index < argc; ++index)
     {
       const std::string argument = argv[index];
+      if (argument == "--fresh-model-per-window")
+      {
+        fresh_model_per_window = true;
+        continue;
+      }
       if (argument == "--E-start" || argument == "--E-stop" ||
           argument == "--delta" || argument == "--intervals")
       {
@@ -42,26 +49,57 @@ int main(int argc, char **argv)
       std::ifstream input(intervals_file);
       if (!input) throw std::runtime_error("cannot open intervals file");
       double low = 0., up = 0.;
-      while (input >> low >> up) intervals.push_back({low, up});
+      while (input >> low)
+      {
+        if (!(input >> up))
+          throw std::invalid_argument("incomplete or invalid interval pair");
+        intervals.push_back({low, up});
+      }
+      if (!input.eof())
+        throw std::invalid_argument("invalid interval file");
     }
     else
     {
-      if (!(delta > 0.) || !(stop > start))
+      if (!std::isfinite(start) || !std::isfinite(stop) ||
+          !std::isfinite(delta) || !(delta > 0.) || !(stop > start))
         throw std::invalid_argument(
             "fixed scan requires --E-start, --E-stop, and positive --delta");
-      for (double low = start; low < stop; low += delta)
-        intervals.push_back({low, std::min(low + delta, stop)});
+      for (double low = start; low < stop;)
+      {
+        const double up = std::min(low + delta, stop);
+        if (!(up > low))
+          throw std::invalid_argument("delta is too small to advance the scan");
+        intervals.push_back({low, up});
+        low = up;
+      }
     }
-
-    std::ostringstream csv;
-    csv << "E_low,E_up,solver_status,interpretation,runtime_seconds,"
-           "scalar_moments,ordinary_blocks,lower_blocks,upper_blocks,"
-           "stationarity_constraints,primal_residual,dual_residual,message\n";
+    if (intervals.empty())
+      throw std::invalid_argument("scan requires at least one interval");
     for (const auto &[low, up] : intervals)
+      if (!std::isfinite(low) || !std::isfinite(up) || low > up)
+        throw std::invalid_argument("require finite E_low <= E_up");
+
+    std::ofstream output;
+    if (!options.output.empty())
     {
-      options.E_low = low;
-      options.E_up = up;
-      const auto result = run_energy_shell_case(options);
+      output.open(options.output);
+      if (!output) throw std::runtime_error("cannot open output file");
+    }
+    const auto emit = [&](const std::string &text) {
+      std::cout << text << std::flush;
+      if (output.is_open())
+      {
+        output << text << std::flush;
+        if (!output) throw std::runtime_error("cannot write output file");
+      }
+    };
+    emit("E_low,E_up,solver_status,interpretation,runtime_seconds,"
+           "scalar_moments,ordinary_blocks,lower_blocks,upper_blocks,"
+           "stationarity_constraints,primal_residual,dual_residual,message\n");
+    const auto write_result = [&](double low, double up,
+                                   const energy_shell_result &result) {
+      std::ostringstream csv;
+      csv << std::setprecision(17);
       std::ostringstream solver_status;
       solver_status << result.solver_status;
       csv << low << ',' << up << ',' << solver_status.str() << ','
@@ -71,16 +109,32 @@ int main(int argc, char **argv)
           << format_block_sizes(result.lower_block_sizes) << "\",\""
           << format_block_sizes(result.upper_block_sizes) << "\","
           << result.stationarity_constraints << ',' << result.primal_residual
-          << ',' << result.dual_residual << ",\"" << result.message
-          << "\"\n";
-    }
-    std::cout << csv.str();
-    if (!options.output.empty())
+          << ',' << result.dual_residual << ",\"";
+      for (char character : result.message)
+      {
+        csv << character;
+        if (character == '"') csv << '"';
+      }
+      csv << "\"\n";
+      emit(csv.str());
+    };
+    if (fresh_model_per_window)
     {
-      std::ofstream output(options.output);
-      if (!output) throw std::runtime_error("cannot open output file");
-      output << csv.str();
+      for (const auto &[low, up] : intervals)
+      {
+        options.E_low = low;
+        options.E_up = up;
+        write_result(low, up, run_energy_shell_case(options));
+      }
     }
+    else
+      with_energy_shell_case(options, [&](auto &relaxation) {
+        for (const auto &[low, up] : intervals)
+        {
+          relaxation.set_window(low, up);
+          write_result(low, up, relaxation.solve_feasibility());
+        }
+      });
     return 0;
   }
   catch (const std::exception &error)

@@ -4,6 +4,7 @@ CXX = clang++
 CXXFLAGS ?= -std=c++20 -O2
 BIN = ../../bin
 CORE_HEADERS = ../../include/lattices.hpp ../../include/operator_operations.hpp \
+	../../include/util.hpp \
 	../../include/spin_hamiltonians_TIsym.hpp \
 	../../include/sos/complex_momentum_dual_double.hpp
 
@@ -17,6 +18,9 @@ $(BIN)/scan_energy_shell: scan_spectrum.cpp include/energy_shell_cli.hpp include
 	$(CXX) $(CXXFLAGS) -stdlib=libc++ $< -o $@ $(INC) $(LIB)
 
 $(BIN)/test_energy_shell: tests/test_energy_shell.cpp include/energy_shell_cli.hpp include/energy_shell_relaxation.hpp $(CORE_HEADERS)
+	$(CXX) $(CXXFLAGS) -stdlib=libc++ $< -o $@ $(INC) $(LIB)
+
+$(BIN)/profile_energy_shell: tests/profile_energy_shell.cpp include/energy_shell_cli.hpp include/energy_shell_relaxation.hpp $(CORE_HEADERS)
 	$(CXX) $(CXXFLAGS) -stdlib=libc++ $< -o $@ $(INC) $(LIB)
 
 test: $(BIN)/test_energy_shell

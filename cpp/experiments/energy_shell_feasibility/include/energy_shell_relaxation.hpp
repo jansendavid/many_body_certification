@@ -67,6 +67,8 @@ class energy_shell_relaxation
   bool constraints_built_{false};
   std::size_t stationarity_constraints_{0};
   std::vector<int> shell_block_sizes_;
+  mosek::fusion::Parameter::t E_low_parameter_;
+  mosek::fusion::Parameter::t E_up_parameter_;
 
   std::vector<SumOfOperators> stationarity_operator_sums() const
   {
@@ -164,27 +166,55 @@ class energy_shell_relaxation
     return unique;
   }
 
-  mosek::fusion::Expression::t linear_block(
-      std::map<std::string, symmetry_sector> &coefficients,
-      int sector, int kx, int ky, int dimension)
+  template <typename Lookup>
+  mosek::fusion::Expression::t sparse_linear_block(int dimension, Lookup lookup)
   {
-    mosek::fusion::Expression::t expression = nullptr;
+    if (dimension <= 0 || dimension > 46340)
+      throw std::overflow_error("invalid PSD block dimension");
+    std::vector<int> rows, columns;
+    std::vector<double> values;
     for (const auto &[moment, index] : this->lattice_.variable_map_)
     {
       if (moment == "0")
         continue;
-      const auto moment_it = coefficients.find(moment);
-      if (moment_it == coefficients.end())
+      const matrix_organizer *matrix = lookup(moment);
+      if (!matrix || !matrix->has_elements_)
         continue;
-      auto &matrix = moment_it->second.at(sector)[kx][ky];
-      if (!matrix.has_elements_)
-        continue;
-      auto term = mosek::fusion::Expr::mul(
-          this->y_->index(index), matrix.make_matrix(dimension, dimension));
-      expression = expression.get() == nullptr
-          ? term : mosek::fusion::Expr::add(expression, term);
+      for (std::size_t i = 0; i < matrix->matrix_values.size(); ++i)
+      {
+        const double value = matrix->matrix_values[i];
+        if (std::abs(value) <= 1e-9)
+          continue;
+        const auto [row, column] = matrix->matrix_positions[i];
+        if (row < 0 || column < 0 || row >= dimension || column >= dimension)
+          throw std::out_of_range("coefficient outside PSD block");
+        rows.push_back(row * dimension + column);
+        columns.push_back(index);
+        values.push_back(value);
+      }
     }
-    return expression;
+    if (values.empty()) return nullptr;
+    // vec(sum_j y_j A_j) = C y, using Fusion's row-major reshape.
+    // A single sparse multiplication avoids one expression tree per moment.
+    const auto coefficients = mosek::fusion::Matrix::sparse(
+        dimension * dimension, this->lattice_.variable_map_.size(),
+        monty::new_array_ptr<int>(rows), monty::new_array_ptr<int>(columns),
+        monty::new_array_ptr<double>(values));
+    return mosek::fusion::Expr::reshape(
+        mosek::fusion::Expr::mul(coefficients, this->y_), dimension, dimension);
+  }
+
+  mosek::fusion::Expression::t linear_block(
+      const shell_coefficients &coefficients,
+      int sector, int kx, int ky, int dimension)
+  {
+    return sparse_linear_block(dimension,
+        [&](const std::string &moment) -> const matrix_organizer * {
+      const auto found = coefficients.find(moment);
+      if (found == coefficients.end()) return nullptr;
+      const auto block = found->second.find({sector, kx, ky});
+      return block == found->second.end() ? nullptr : &block->second;
+    });
   }
 
 public:
@@ -198,8 +228,19 @@ public:
     if (!lattice.energy_shell_hamiltonian_)
       throw std::invalid_argument(
           "energy-shell relaxation requires an operator Hamiltonian");
-    if (options.E_low > options.E_up)
-      throw std::invalid_argument("E_low must not exceed E_up");
+    E_low_parameter_ = this->M_->parameter("shell_E_low");
+    E_up_parameter_ = this->M_->parameter("shell_E_up");
+    set_window(options.E_low, options.E_up);
+  }
+
+  void set_window(double low, double up)
+  {
+    if (!std::isfinite(low) || !std::isfinite(up) || low > up)
+      throw std::invalid_argument("require finite E_low <= E_up");
+    E_low_parameter_->setValue(low);
+    E_up_parameter_->setValue(up);
+    options_.E_low = low;
+    options_.E_up = up;
   }
 
   void build_constraints()
@@ -211,7 +252,23 @@ public:
     if (!rows.empty())
       this->set_linear_constraints_vec(rows);
 
-    base_type::fix_constrains();
+    for (const auto &[sector, block] : this->sectors_)
+      for (int kx = 0; kx < this->lattice_.Lx_; ++kx)
+        for (int ky = 0; ky < this->lattice_.Ly_; ++ky)
+        {
+          const int dimension = 2 * block.block_shifts[kx][ky];
+          if (dimension == 0) continue;
+          auto ordinary = sparse_linear_block(dimension,
+              [&](const std::string &moment) -> const matrix_organizer * {
+            const auto found = this->As_.find(moment);
+            if (found == this->As_.end()) return nullptr;
+            return &found->second.at(sector).at(kx).at(ky);
+          });
+          if (ordinary.get() != nullptr)
+            this->M_->constraint(ordinary, mosek::fusion::Domain::inPSDCone());
+        }
+    // RDM and stationarity constraints retain their existing implementation.
+    base_type::fix_constrains(false);
 
     for (auto &sector : this->sectors_)
       for (int kx = 0; kx < this->lattice_.Lx_; ++kx)
@@ -232,9 +289,9 @@ public:
             inserted = mosek::fusion::Expr::mul(0., moment);
 
           auto lower = mosek::fusion::Expr::sub(
-              inserted, mosek::fusion::Expr::mul(options_.E_low, moment));
+              inserted, mosek::fusion::Expr::mul(E_low_parameter_, moment));
           auto upper = mosek::fusion::Expr::sub(
-              mosek::fusion::Expr::mul(options_.E_up, moment), inserted);
+              mosek::fusion::Expr::mul(E_up_parameter_, moment), inserted);
           this->M_->constraint(lower, mosek::fusion::Domain::inPSDCone());
           this->M_->constraint(upper, mosek::fusion::Domain::inPSDCone());
           shell_block_sizes_.push_back(complex_dimension);
@@ -245,6 +302,17 @@ public:
     this->M_->setSolverParam("intpntCoTolPfeas", options_.solver_tolerance);
     this->M_->setSolverParam("intpntCoTolDfeas", options_.solver_tolerance);
     constraints_built_ = true;
+    // make_matrix and new_array_ptr copy the coefficient data into Fusion.
+    // The assembled model and its endpoint parameters no longer use these
+    // construction tables. Keep TI relations for callers adding RDMs later.
+    this->As_.clear();
+    this->energy_shell_As_.clear();
+    this->energy_shell_moment_As_.clear();
+    this->linear_constraint_rows_.clear();
+    this->linear_constraint_rows_.shrink_to_fit();
+    this->lattice_.energy_shell_entry_cache_.clear();
+    this->lattice_.energy_shell_entry_cache_.rehash(0);
+    this->lattice_.clear_caches();
   }
 
   energy_shell_result solve_feasibility()

@@ -634,7 +634,7 @@ public:
 		{
 			std::cout << "permutation error" << std::endl;
 		}
-		if (signsym != "xyz" and signsym != "y" and signsym != "None")
+		if (signsym != "xyz" and signsym != "xy" and signsym != "y" and signsym != "None")
 		{
 			std::cout << "sign symmetrie error" << std::endl;
 		}
@@ -1207,6 +1207,10 @@ public:
 							register_operator_sum(
 								entry, "energy-shell Hamiltonian insertion");
 						}
+				// Registration owns its TI relations. No insertion-entry reference
+				// survives this row; recompute entries during coefficient assembly.
+				energy_shell_entry_cache_.clear();
+				clear_caches();
 			}
 		}
 		register_energy_shell_stationarity();

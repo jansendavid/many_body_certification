@@ -6,25 +6,6 @@
 #include "symmetries.hpp"
 using namespace mosek::fusion;
 using namespace monty;
-int get_sec_tfi(op_vec op)
-{
-    // computes the sector of a given vector of operators
-    // NOTE: all are of the form vec{S_i}vec{S_j} in the Hamiltonian is needed. For e.g., TFI, small modifications must be made
-    int sxy = 1;
-    for (auto a : op)
-    {
-        if (a.dir_ == "x")
-        {
-            sxy *= -1;
-        }
-        if (a.dir_ == "y")
-        {
-
-            sxy *= -1;
-        }
-    }
-    return sxy;
-}
 void add_state_tfi(basis_structure &states, op_vec op, std::map<int, int> map_sec, int Ly, int Lx)
 {
     // adds a state to a basis

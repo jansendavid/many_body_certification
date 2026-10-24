@@ -107,9 +107,36 @@ void test_exact_indexing()
 {
   const auto chain = build_periodic_tfi_1d_operator(3, -1., -0.5);
   assert(chain.get_terms().size() == 6);
+  int xx_terms = 0;
+  int z_terms = 0;
   for (const auto &[label, term] : chain.get_terms())
+  {
+    if (term.get_op().size() == 2)
+    {
+      assert(term.get_op()[0].get_dir() == "x");
+      assert(term.get_op()[1].get_dir() == "x");
+      ++xx_terms;
+    }
+    else
+    {
+      assert(term.get_op().size() == 1);
+      assert(term.get_op()[0].get_dir() == "z");
+      ++z_terms;
+    }
     for (const auto &factor : term.get_op())
       assert(factor.pos() >= 0 && factor.pos() < 3);
+  }
+  assert(xx_terms == 3 && z_terms == 3);
+
+  const std::vector<int> offset{1, 3};
+  const op_vec x{{spin_op("x", {0, 0}, offset)}};
+  const op_vec y{{spin_op("y", {0, 0}, offset)}};
+  const op_vec z{{spin_op("z", {0, 0}, offset)}};
+  assert(get_sec_tfi(x) == -1 && get_sec_tfi(y) == -1);
+  assert(get_sec_tfi(z) == 1);
+  assert(is_zero_signsym_xy(x));
+  assert(!is_zero_signsym_xy(op_vec{
+      spin_op("x", {0, 0}, offset), spin_op("y", {0, 1}, offset)}));
 
   const auto square = build_periodic_xxz_2d_operator(2, 2, 1., 0.8);
   assert(!square.get_terms().empty());
@@ -137,6 +164,10 @@ void test_sdp_against_exact_1d()
   assert(exact_shell_occupied(eigenvalues, options.E_low, options.E_up));
   const auto ground = run_energy_shell_case(options);
   assert(ground.status == energy_shell_status::feasible_inconclusive);
+  options.use_block_diagonalization = false;
+  const auto unblocked_ground = run_energy_shell_case(options);
+  assert(unblocked_ground.status == ground.status);
+  options.use_block_diagonalization = true;
 
   options.E_low = eigenvalues.back() + 2.;
   options.E_up = eigenvalues.back() + 3.;
@@ -185,12 +216,102 @@ void test_sdp_against_exact_2d()
   assert(unblocked.status == result.status);
 }
 
+void test_coefficient_compaction()
+{
+  matrix_organizer matrix;
+  matrix.add_values({0, 0}, 1.);
+  matrix.add_values({0, 0}, -1.);
+  matrix.add_values({0, 1}, 1e-9); // make_matrix excludes the boundary
+  matrix.add_values({1, 0}, 2e-9);
+  matrix.add_values({1, 1}, -3.);
+  matrix.compact();
+  assert(matrix.has_elements_);
+  assert((matrix.matrix_positions == std::vector<int_pair>{{1, 0}, {1, 1}}));
+  assert((matrix.matrix_values == std::vector<double>{2e-9, -3.}));
+  matrix.compact(); // idempotent
+  assert(matrix.matrix_values.size() == 2);
+  matrix_organizer zero;
+  zero.add_values({0, 0}, 1.);
+  zero.add_values({0, 0}, -1.);
+  zero.compact();
+  assert(!zero.has_elements_ && zero.matrix_values.empty());
+}
+
+void test_repeated_windows()
+{
+  for (int length : {3, 4, 5})
+    for (int shell_level : {1, 2})
+    {
+      energy_shell_cli_options options;
+      options.L = length;
+      options.J = -1.;
+      options.field = -0.7;
+      options.moment_level = 2;
+      options.shell_level = shell_level;
+      const auto energies = exact_eigenvalues(
+          build_periodic_tfi_1d_operator(length, options.J, options.field), length);
+      const double ground = energies.front();
+      const double middle = energies[energies.size() / 2];
+      const double top = energies.back();
+      const std::vector<std::pair<double, double>> windows{
+          {ground - 1e-4, ground + 1e-4}, // A: occupied
+          {top + 1., top + 2.},           // B: provably empty
+          {ground - 1e-4, ground + 1e-4}, // A again
+          {middle - 1e-4, middle + 1e-4},
+          {top - 1e-4, top + 1e-4},
+          {ground, ground}};             // zero width
+      std::vector<energy_shell_result> fresh;
+      for (const auto &[low, up] : windows)
+      {
+        options.E_low = low;
+        options.E_up = up;
+        fresh.push_back(with_energy_shell_case(options, [](auto &relaxation) {
+          relaxation.M_->setSolverParam("numThreads", 1);
+          return relaxation.solve_feasibility();
+        }));
+      }
+      with_energy_shell_case(options, [&](auto &relaxation) {
+        relaxation.M_->setSolverParam("numThreads", 1);
+        // Invalid updates must leave both parameters unchanged.
+        for (const auto &[low, up] : std::vector<std::pair<double, double>>{
+                 {1., -1.}, {0., std::numeric_limits<double>::infinity()},
+                 {std::numeric_limits<double>::quiet_NaN(), 0.}})
+        {
+          bool rejected = false;
+          try { relaxation.set_window(low, up); }
+          catch (const std::invalid_argument &) { rejected = true; }
+          assert(rejected);
+        }
+        for (std::size_t i = 0; i < windows.size(); ++i)
+        {
+          relaxation.set_window(windows[i].first, windows[i].second);
+          const auto reused = relaxation.solve_feasibility();
+          assert(reused.status == fresh[i].status);
+          assert(reused.scalar_moments == fresh[i].scalar_moments);
+          assert(reused.stationarity_constraints == fresh[i].stationarity_constraints);
+          assert(reused.ordinary_block_sizes == fresh[i].ordinary_block_sizes);
+          assert(reused.lower_block_sizes == fresh[i].lower_block_sizes);
+          assert(reused.upper_block_sizes == fresh[i].upper_block_sizes);
+          assert(reused.status == (i == 1
+              ? energy_shell_status::certified_empty
+              : energy_shell_status::feasible_inconclusive));
+          assert(relaxation.As_.empty());
+          assert(relaxation.energy_shell_As_.empty());
+          assert(relaxation.energy_shell_moment_As_.empty());
+          assert(relaxation.lattice_.energy_shell_entry_cache_.empty());
+        }
+      });
+    }
+}
+
 int main()
 {
   test_operator_insertion_hermiticity();
   test_exact_indexing();
   test_sdp_against_exact_1d();
   test_sdp_against_exact_2d();
+  test_coefficient_compaction();
+  test_repeated_windows();
   std::cout << "energy-shell tests passed\n";
   return 0;
 }

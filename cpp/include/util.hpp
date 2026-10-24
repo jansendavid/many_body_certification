@@ -23,6 +23,27 @@ struct matrix_organizer
   int variable_index{0};
   bool has_elements_ = false;
 
+  // Only call after all contributions have been accumulated. Match the
+  // filtering in make_matrix exactly; never prune partial Fourier sums.
+  void compact()
+  {
+    std::size_t retained = 0;
+    for (std::size_t i = 0; i < matrix_values.size(); ++i)
+      if (std::abs(matrix_values[i]) > 1e-9)
+      {
+        matrix_positions[retained] = matrix_positions[i];
+        matrix_values[retained++] = matrix_values[i];
+      }
+    if (retained != matrix_values.size())
+    {
+      matrix_positions.resize(retained);
+      matrix_values.resize(retained);
+      matrix_positions.shrink_to_fit();
+      matrix_values.shrink_to_fit();
+    }
+    has_elements_ = !matrix_values.empty();
+  }
+
   void add_values(int_pair position, double value)
   {
     has_elements_ = true;

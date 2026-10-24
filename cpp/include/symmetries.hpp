@@ -553,6 +553,16 @@ std::pair<int, int> get_sec(op_vec op)
   return std::pair<int, int>(sxy, syz);
 }
 
+inline int get_sec_tfi(op_vec op)
+{
+  // Global Z parity for H = J sum X_i X_{i+1} + h sum Z_i.
+  int parity = 1;
+  for (const auto &factor : op)
+    if (factor.get_dir() == "x" || factor.get_dir() == "y")
+      parity = -parity;
+  return parity;
+}
+
 void add_state(basis_structure &states, op_vec op, std::map<std::pair<int, int>, int> map_sec)
 {
   // adds a state to a basis
@@ -729,27 +739,12 @@ bool is_zero_signsym_xyz(operator_vector op)
 template <typename operator_vector>
 bool is_zero_signsym_xy(operator_vector op)
 {
-
-  std::vector<std::string> dirs = {"x", "y"};
-  for (auto dir_ : dirs)
-  {
-    int fac = 1;
-    for (auto a : op)
-    {
-
-      if (a.get_dir() == dir_)
-      {
-        fac *= -1;
-      }
-    }
-    if (fac < 0)
-    {
-
-      return true;
-    }
-  }
-
-  return false;
+  // Conjugation by global Z changes X and Y together.
+  int parity = 1;
+  for (const auto &factor : op)
+    if (factor.get_dir() == "x" || factor.get_dir() == "y")
+      parity = -parity;
+  return parity < 0;
 }
 template <typename operator_vector>
 bool is_zero_signsym_y(operator_vector op)

@@ -110,7 +110,26 @@ int main()
   });
   basis.M_->solve();
 
-  std::cout << "Solution: " << std::setprecision(9)
-            << M->primalObjValue() << std::endl;
+  const double solution = M->primalObjValue();
+  std::cout << "Solution: " << std::setprecision(12)
+            << solution << std::endl;
+  constexpr double expected_solution = -0.70246550753;
+  constexpr double regression_tolerance = 1e-6;
+  if (M->getProblemStatus() != ProblemStatus::PrimalAndDualFeasible ||
+      M->getPrimalSolutionStatus() != SolutionStatus::Optimal ||
+      M->getDualSolutionStatus() != SolutionStatus::Optimal)
+  {
+    std::cerr << "FAIL: MOSEK did not return an optimal primal/dual solution\n";
+    return 1;
+  }
+  if (std::abs(solution - expected_solution) > regression_tolerance)
+  {
+    std::cerr << "FAIL: expected " << std::setprecision(12)
+              << expected_solution << " +/- " << regression_tolerance
+              << ", got " << solution << '\n';
+    return 1;
+  }
+  std::cout << "PASS: reference objective reproduced within "
+            << regression_tolerance << std::endl;
   return 0;
 }

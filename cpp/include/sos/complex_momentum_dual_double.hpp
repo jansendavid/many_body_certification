@@ -10,12 +10,71 @@
 #include "reduced_dms.hpp"
 #include "operator_operations.hpp"
 #include <chrono>
+#include <type_traits>
+#include <utility>
+#include <tuple>
 #include <Eigen/Sparse>
 #include <Eigen/SparseQR>
 using namespace mosek::fusion;
 using namespace monty;
 
+// Fusion uses checked 32-bit products for sparse matrix shapes, even when
+// few entries are nonzero. Split wide coefficient maps into safe column
+// ranges and sum their linear images, preserving every coefficient.
+inline Expression::t sparse_linear_image_double(
+    int nrows, int ncols, const std::vector<int> &rows,
+    const std::vector<int> &cols, const std::vector<double> &values,
+    Expression::t vector)
+{
+  const int width = std::max(1, 1000000000 / nrows);
+  Expression::t result = nullptr;
+  for (int begin = 0; begin < ncols; begin += width)
+  {
+    const int end = std::min(ncols, begin + width);
+    std::vector<int> chunk_rows, chunk_cols;
+    std::vector<double> chunk_values;
+    for (std::size_t k = 0; k < values.size(); ++k)
+      if (cols[k] >= begin && cols[k] < end)
+      {
+        chunk_rows.push_back(rows[k]);
+        chunk_cols.push_back(cols[k] - begin);
+        chunk_values.push_back(values[k]);
+      }
+    if (chunk_values.empty())
+      continue;
+    auto matrix = Matrix::sparse(nrows, end - begin,
+        monty::new_array_ptr(chunk_rows), monty::new_array_ptr(chunk_cols),
+        monty::new_array_ptr(chunk_values));
+    auto contribution = Expr::mul(matrix, vector->slice(begin, end));
+    result = result.get() == nullptr ? contribution : Expr::add(result, contribution);
+  }
+  return result;
+}
+
 using symmetry_sector = std::map<int, std::vector<std::vector<matrix_organizer>>>;
+// Shell matrices touch only a subset of the ordinary scalar moments.
+// Missing (sector, kx, ky) entries denote zero, without allocating containers.
+using shell_coefficients = std::map<std::string,
+    std::map<std::tuple<int, int, int>, matrix_organizer>>;
+
+template <typename Lattice, typename = void>
+struct supports_energy_shell_double : std::false_type
+{
+};
+
+template <typename Lattice>
+struct supports_energy_shell_double<
+    Lattice,
+    std::void_t<
+        decltype(std::declval<Lattice &>().generate_TI_map_double(false, false)),
+        decltype(std::declval<Lattice &>().energy_shell_states_),
+        decltype(std::declval<Lattice &>().energy_shell_hamiltonian_),
+        decltype(std::declval<Lattice &>().energy_shell_entry_cache_),
+        decltype(std::declval<Lattice &>().get_energy_shell_entry(
+            std::declval<const op_vec &>(), std::declval<const op_vec &>(),
+            0, 0))>> : std::true_type
+{
+};
 
 template <typename Lattice>
 class momentum_block_double
@@ -190,9 +249,6 @@ public:
  {
   const int Ly = lattice_.Ly_;
   const int Lx = lattice_.Lx_;
-  const int n_states = static_cast<int>(lattice_.states_[sign_sector_][0].size() +
-                                        lattice_.states_[sign_sector_][1].size());
-
   int i = 0;
   for (auto it1 = operator_1.begin(); it1 != operator_1.end(); ++it1)
   {
@@ -214,7 +270,11 @@ public:
 
             for (int mat_pos_x = 0; mat_pos_x < Lx; ++mat_pos_x)
             {
-              const int shift_initial = block_shifts[mat_pos_x][mat_pos_y] % n_states;
+              // Sector zero has an identity row at zero momentum, even when
+              // its operator basis contains only one element.
+              const int shift_initial =
+                  sign_sector_ == 0 && mat_pos_x == 0 && mat_pos_y == 0
+                      ? 1 : 0;
               const int dim = block_shifts[mat_pos_x][mat_pos_y];
               const std::complex<double> FT_factor_x = FTx_(pos_x, mat_pos_x);
               const std::complex<double> total_prefactor =
@@ -416,7 +476,7 @@ shift={dim,0};
   }
 
   void generate_energy_shell_block(
-      std::map<std::string, symmetry_sector> &energy_shell_As)
+      shell_coefficients &energy_shell_As)
   {
     if (!lattice_.energy_shell_hamiltonian_)
       return;
@@ -433,7 +493,7 @@ shift={dim,0};
       const auto add_identity_row_entry = [&](const std::string &moment,
                                                int column,
                                                std::complex<double> value) {
-        auto &cell = energy_shell_As[moment][sign_sector_][0][0];
+        auto &cell = energy_shell_As[moment][{sign_sector_, 0, 0}];
         const double re = value.real();
         const double im = value.imag();
         if (column == 0)
@@ -542,8 +602,8 @@ shift={dim,0};
                 for (const auto &[moment, coefficient] : entry)
                 {
                   const auto total = coefficient * sector_prefactor * fourier;
-                  auto &cell = energy_shell_As[moment][sign_sector_]
-                                                [momentum_x][momentum_y];
+                  auto &cell = energy_shell_As[moment][
+                      {sign_sector_, momentum_x, momentum_y}];
                   const double re = 0.5 * total.real();
                   if (std::abs(re) > 1e-9)
                   {
@@ -584,7 +644,7 @@ shift={dim,0};
   }
 
   void generate_energy_shell_moment_block(
-      std::map<std::string, symmetry_sector> &shell_moment_As)
+      shell_coefficients &shell_moment_As)
   {
     const int even_dimension = static_cast<int>(
         lattice_.energy_shell_states_[sign_sector_][0].size());
@@ -595,7 +655,7 @@ shift={dim,0};
     if (sign_sector_ == 0)
     {
       const int dim = energy_shell_block_shifts[0][0];
-      auto &identity = shell_moment_As["1"][sign_sector_][0][0];
+      auto &identity = shell_moment_As["1"][{sign_sector_, 0, 0}];
       identity.add_values({0, 0}, 0.5);
       identity.add_values({dim, dim}, 0.5);
       const double scale = 0.5 * std::sqrt(lattice_.Lx_ * lattice_.Ly_);
@@ -614,7 +674,7 @@ shift={dim,0};
         const auto coefficient = normal_phase * relation.second *
                                  basis_phase * scale;
         const int column = static_cast<int>(index) + 1;
-        auto &cell = shell_moment_As[moment][sign_sector_][0][0];
+        auto &cell = shell_moment_As[moment][{sign_sector_, 0, 0}];
         const double re = coefficient.real();
         const double im = coefficient.imag();
         if (std::abs(re) > 1e-9)
@@ -663,8 +723,8 @@ shift={dim,0};
                         ? 1 : 0;
                 const auto total = reduced.prefac_ * sector_prefactor *
                     FTx_(pos_x, momentum_x) * FTy_(pos_y, momentum_y);
-                auto &cell = shell_moment_As[reduced.op_][sign_sector_]
-                                             [momentum_x][momentum_y];
+                auto &cell = shell_moment_As[reduced.op_][
+                    {sign_sector_, momentum_x, momentum_y}];
                 const double re = 0.5 * total.real();
                 if (std::abs(re) > 1e-9)
                 {
@@ -721,8 +781,8 @@ public:
   // contains the matrices As, for each sign symmetrye we have LxL blocks
   std::map<std::string, symmetry_sector> As_;
 	std::map<std::string, symmetry_sector> state_optimality_As_;
-	std::map<std::string, symmetry_sector> energy_shell_As_;
-	std::map<std::string, symmetry_sector> energy_shell_moment_As_;
+	shell_coefficients energy_shell_As_;
+	shell_coefficients energy_shell_moment_As_;
   // for the reduced density matrix
   std::map<rdm_operator, std::vector<std::map<std::string, Matrix::t>>> sigmas_;
   Matrix::t Psp;
@@ -773,46 +833,23 @@ public:
       As_.insert({it->first, symmetry_sector()});
 		if (enable_state_optimality_conditions_)
 		  state_optimality_As_.insert({it->first, symmetry_sector()});
-		if (enable_energy_shell_conditions_)
-		{
-		  energy_shell_As_.insert({it->first, symmetry_sector()});
-		  energy_shell_moment_As_.insert({it->first, symmetry_sector()});
-		}
       for (auto it_sign_sector = sectors_.begin(); it_sign_sector != sectors_.end(); ++it_sign_sector)
       {
         As_[it->first][it_sign_sector->first] = {};
 		if (enable_state_optimality_conditions_)
 		  state_optimality_As_[it->first][it_sign_sector->first] = {};
-		if (enable_energy_shell_conditions_)
-		{
-		  energy_shell_As_[it->first][it_sign_sector->first] = {};
-		  energy_shell_moment_As_[it->first][it_sign_sector->first] = {};
-		}
 
         for (int i = 0; i < lattice_.Lx_; i++)
         {
           As_[it->first][it_sign_sector->first].push_back({});
 		  if (enable_state_optimality_conditions_)
 			state_optimality_As_[it->first][it_sign_sector->first].push_back({});
-		  if (enable_energy_shell_conditions_)
-		  {
-			energy_shell_As_[it->first][it_sign_sector->first].push_back({});
-			energy_shell_moment_As_[it->first][it_sign_sector->first]
-				.push_back({});
-		  }
           for (int j = 0; j < lattice_.Ly_; j++)
           {
             As_[it->first][it_sign_sector->first][i].push_back(matrix_organizer());
 			if (enable_state_optimality_conditions_)
 			  state_optimality_As_[it->first][it_sign_sector->first][i]
 				  .push_back(matrix_organizer());
-			if (enable_energy_shell_conditions_)
-			{
-			  energy_shell_As_[it->first][it_sign_sector->first][i]
-				  .push_back(matrix_organizer());
-			  energy_shell_moment_As_[it->first][it_sign_sector->first][i]
-				  .push_back(matrix_organizer());
-			}
           }
         }
       }
@@ -823,9 +860,18 @@ public:
 	if (enable_state_optimality_conditions_)
 	  for (auto &sector : sectors_)
 		sector.second.initialize_state_optimality_block_shifts();
-	if (enable_energy_shell_conditions_)
-	  for (auto &sector : sectors_)
-		sector.second.initialize_energy_shell_block_shifts();
+		if constexpr (supports_energy_shell_double<Lattice>::value)
+		{
+		  if (enable_energy_shell_conditions_)
+			for (auto &sector : sectors_)
+			  sector.second.initialize_energy_shell_block_shifts();
+		}
+		else if (enable_energy_shell_conditions_)
+		{
+		  throw std::logic_error(
+			  "energy-shell conditions requested for a lattice that does not "
+			  "support them");
+		}
 
     std::cout << "Coefficient phase 1/2: ordinary moment blocks" << std::endl;
     for (auto it_2 = sectors_.begin(); it_2 != sectors_.end(); ++it_2)
@@ -855,21 +901,31 @@ public:
 		sector.second.generate_state_optimality_block(state_optimality_As_);
 	  report_state_optimality_matrix_diagnostics();
 	}
-	if (enable_energy_shell_conditions_)
-	{
-	  std::cout << "Coefficient phase: energy-shell Hamiltonian blocks"
-				<< std::endl;
-	  for (auto &sector : sectors_)
-	  {
-		sector.second.generate_energy_shell_moment_block(
-			energy_shell_moment_As_);
-		sector.second.generate_energy_shell_block(energy_shell_As_);
-	  }
-	  report_coefficient_matrix_diagnostics(
-		  energy_shell_moment_As_, "energy-shell moment");
-	  report_coefficient_matrix_diagnostics(
-		  energy_shell_As_, "energy-shell Hamiltonian");
-	}
+		if constexpr (supports_energy_shell_double<Lattice>::value)
+		{
+		  if (enable_energy_shell_conditions_)
+		  {
+			std::cout << "Coefficient phase: energy-shell Hamiltonian blocks"
+					  << std::endl;
+			for (auto &sector : sectors_)
+			{
+			  sector.second.generate_energy_shell_moment_block(
+				  energy_shell_moment_As_);
+			  sector.second.generate_energy_shell_block(energy_shell_As_);
+			}
+			report_coefficient_matrix_diagnostics(
+				energy_shell_moment_As_, "energy-shell moment");
+			report_coefficient_matrix_diagnostics(
+				energy_shell_As_, "energy-shell Hamiltonian");
+			for (auto &[moment, sectors] : As_)
+			  for (auto &[sector, by_x] : sectors)
+				for (auto &by_y : by_x)
+				  for (auto &matrix : by_y)
+					matrix.compact();
+			compact_shell_coefficients(energy_shell_moment_As_);
+			compact_shell_coefficients(energy_shell_As_);
+		  }
+		}
 
     return;
   };
@@ -926,20 +982,36 @@ public:
 			"state-optimality coefficient matrix is not Hermitian");
 	}
 
+	static void compact_shell_coefficients(shell_coefficients &coefficients)
+	{
+	  for (auto moment = coefficients.begin(); moment != coefficients.end();)
+	  {
+		for (auto block = moment->second.begin(); block != moment->second.end();)
+		{
+		  block->second.compact();
+		  if (!block->second.has_elements_)
+			block = moment->second.erase(block);
+		  else
+			++block;
+		}
+		if (moment->second.empty())
+		  moment = coefficients.erase(moment);
+		else
+		  ++moment;
+	  }
+	}
+
 	void report_coefficient_matrix_diagnostics(
-		const std::map<std::string, symmetry_sector> &coefficients,
+		const shell_coefficients &coefficients,
 		const std::string &name) const
 	{
 	  double largest_discrepancy = 0.;
 	  for (const auto &[moment, by_sector] : coefficients)
 	  {
 		(void)moment;
-		for (const auto &[sector, by_x] : by_sector)
+		for (const auto &[block, matrix] : by_sector)
 		{
-		  (void)sector;
-		  for (const auto &by_y : by_x)
-			for (const auto &matrix : by_y)
-			{
+		  (void)block;
 			  std::map<int_pair, double> values;
 			  for (std::size_t index = 0;
 				   index < matrix.matrix_positions.size(); ++index)
@@ -954,7 +1026,6 @@ public:
 					std::abs(value - (transposed == values.end()
 						? 0. : transposed->second)));
 			  }
-			}
 		}
 	  }
 	  if (largest_discrepancy > 1e-7)
@@ -962,9 +1033,21 @@ public:
 	}
   void initialize_all_maps(rdms_struct rdms)
   {
-		this->lattice_.generate_TI_map_double(
-			enable_state_optimality_conditions_,
-			enable_energy_shell_conditions_);
+		if constexpr (supports_energy_shell_double<Lattice>::value)
+		{
+		  this->lattice_.generate_TI_map_double(
+			  enable_state_optimality_conditions_,
+			  enable_energy_shell_conditions_);
+		}
+		else
+		{
+		  if (enable_energy_shell_conditions_)
+			throw std::logic_error(
+				"energy-shell conditions requested for a lattice that does not "
+				"support them");
+		  this->lattice_.generate_TI_map_double(
+			  enable_state_optimality_conditions_);
+		}
     if (rdms.size() > 0)
     {
 
@@ -1076,6 +1159,36 @@ Psp=Matrix::t(Matrix::sparse(
   }
     return;
   }
+  void set_sparse_linear_constraints(
+      const std::set<std::vector<std::pair<int, double>>> &linear_constraints)
+  {
+    nr_of_linear_constraints = static_cast<int>(linear_constraints.size());
+    const int moment_count = static_cast<int>(lattice_.variable_map_.size());
+    std::vector<int> rows;
+    std::vector<int> cols;
+    std::vector<double> values;
+    int column = 0;
+    for (const auto &constraint : linear_constraints)
+    {
+      for (const auto &[row, value] : constraint)
+      {
+        if (row < 0 || row >= moment_count)
+          throw std::out_of_range("sparse linear constraint moment index");
+        if (std::abs(value) > 1e-15)
+        {
+          rows.push_back(row);
+          cols.push_back(column);
+          values.push_back(value);
+        }
+      }
+      ++column;
+    }
+    Psp = Matrix::t(Matrix::sparse(
+        moment_count, nr_of_linear_constraints,
+        monty::new_array_ptr<int>(rows),
+        monty::new_array_ptr<int>(cols),
+        monty::new_array_ptr<double>(values)));
+  }
   void generate_rdms(rdms_struct rdms)
   {
 
@@ -1118,10 +1231,11 @@ public:
     if (it != this->lattice_.variable_map_.end())
       this->M_->constraint(y_->index(it->second), Domain::equalsTo(0.0));
   }
-  void fix_constrains()
+  void fix_constrains(bool build_ordinary_blocks = true)
   {
 
     // iterate over sign sector
+    if (build_ordinary_blocks)
     for (auto sign_symm_sector : this->sectors_)
     {
 
@@ -1147,14 +1261,20 @@ public:
 
           if (matrices.size() > 0)
           {
-
-            Expression::t ee = matrices[0];
-            for (int n = 1; n < matrices.size(); n++)
+            // Fusion evaluates addition trees recursively. Pairwise reduction
+            // avoids stack overflow when a large momentum block has thousands
+            // of scalar-moment contributions.
+            while (matrices.size() > 1)
             {
-              ee = Expr::add(ee, matrices[n]);
+              std::vector<Expression::t> next;
+              next.reserve((matrices.size() + 1) / 2);
+              for (std::size_t n = 0; n + 1 < matrices.size(); n += 2)
+                next.push_back(Expr::add(matrices[n], matrices[n + 1]));
+              if (matrices.size() % 2 != 0)
+                next.push_back(matrices.back());
+              matrices = std::move(next);
             }
-
-            this->M_->constraint(ee, Domain::inPSDCone());
+            this->M_->constraint(matrices.front(), Domain::inPSDCone());
           }
         }
       }
@@ -1238,10 +1358,10 @@ public:
     {
       auto energy = Expr::dot(this->energy_vec_, y_);
       this->M_->constraint(
-          Expr::sub(energy, this->energy_bounds_["E_upper"]->index(0)),
+          Expr::sub(energy, this->energy_bounds_["E_upper"]),
           Domain::lessThan(0.0));
       this->M_->constraint(
-          Expr::sub(energy, this->energy_bounds_["E_lower"]->index(0)),
+          Expr::sub(energy, this->energy_bounds_["E_lower"]),
           Domain::greaterThan(0.0));
     }
 
@@ -1273,6 +1393,10 @@ public:
   Constraint::t final_constraint_;
   Expression::t A_vector = nullptr;
 	Expression::t state_optimality_A_vector = nullptr;
+  // Optional affine Hamiltonian correction, set before fix_constrains().
+  Expression::t state_optimality_parameter_correction = nullptr;
+  Expression::t energy_coefficient_rhs = nullptr;
+  std::vector<int> energy_parameter_support;
   Expression::t Lamba_vector = nullptr;
   Expression::t LC_vector = nullptr;
   Expression::t epsilon_vec_flat = nullptr;
@@ -1360,6 +1484,11 @@ public:
 		  {
 			const int state_optimality_matrix_dimension = 2 *
 				sign_symm_sector.second.state_optimality_block_shifts[i][j];
+            if (state_optimality_matrix_dimension == 0)
+            {
+              state_optimality_Xs_[sign_symm_sector.first][i].push_back(nullptr);
+              continue;
+            }
 			auto state_optimality_X = this->M_->variable(
 				"state_optimality_X_" +
 					std::to_string(sign_symm_sector.first) + "_" +
@@ -1419,6 +1548,8 @@ public:
 	Expression::t totalvec = A_vector;
 	if (state_optimality_A_vector.get() != nullptr)
 	  totalvec = Expr::add(totalvec, state_optimality_A_vector);
+    if (state_optimality_parameter_correction.get() != nullptr)
+      totalvec = Expr::add(totalvec, state_optimality_parameter_correction);
 	if (Lamba_vector.get() != nullptr)
 	  totalvec = Expr::add(totalvec, Lamba_vector);
     if (this->nr_of_linear_constraints > 0)
@@ -1448,7 +1579,8 @@ public:
           totalvec, Expr::mul(zero_selector, zero_moment_multiplier_));
     }
     auto updated_expression =
-        Expr::add(Expr::add(totalvec, epsilon_vec_flat), this->b_);
+        Expr::add(Expr::add(totalvec, epsilon_vec_flat),
+                  energy_coefficient_rhs.get() == nullptr ? this->b_ : energy_coefficient_rhs);
     if (this->lattice_.uses_1d_reflection())
     {
       final_constraint_->remove();
@@ -1508,23 +1640,6 @@ public:
           std::vector<int> rows_b, cols_b;
           std::vector<double> vals_b;
 
-          const auto add_block_entries =
-              [&](const Matrix::t &mat, int moment_index) {
-                auto data = mat->getDataAsArray();
-
-                for (int r = 0; r < block_size; r++)
-                  for (int c = 0; c < block_size; c++)
-                  {
-                    double v = (*data)[r * block_size + c];
-                    if (std::abs(v) > 1e-15)
-                    {
-                      rows_b.push_back(moment_index);
-                      cols_b.push_back(r * block_size + c);
-                      vals_b.push_back(v);
-                    }
-                  }
-              };
-
           for (auto &op : this->lattice_.variable_map_)
           {
             if (op.first == "0")
@@ -1537,19 +1652,31 @@ public:
               // construction already packages the conjugate block into this
               // real PSD variable; adding the mirror block a second time
               // over-constrains the relaxation.
-              auto mat = A_block.make_matrix(block_size, block_size);
-              add_block_entries(mat, el);
+              // Read the organizer's sparse entries directly, using the same
+              // cutoff as make_matrix; avoid densifying every moment block.
+              for (std::size_t k = 0; k < A_block.matrix_values.size(); ++k)
+              {
+                const double value = A_block.matrix_values[k];
+                if (std::abs(value) > 1e-9)
+                {
+                  rows_b.push_back(el);
+                  cols_b.push_back(A_block.matrix_positions[k].first * block_size +
+                                   A_block.matrix_positions[k].second);
+                  vals_b.push_back(value);
+                }
+              }
             }
           }
 
           if (vals_b.empty())
             continue;
 
-          auto A_block_sparse = Matrix::sparse(
-              n_constraints, n_vars_block, monty::new_array_ptr(rows_b),
-              monty::new_array_ptr(cols_b), monty::new_array_ptr(vals_b));
-
-          auto contribution = Expr::mul(A_block_sparse, x_block);
+          std::cout << "Assembling moment map sector=" << sign_symm_sector.first
+                    << " momentum=" << i << "," << j << " shape=" << n_constraints
+                    << "x" << n_vars_block << " nnz=" << vals_b.size() << std::endl;
+          auto contribution = sparse_linear_image_double(
+              n_constraints, n_vars_block, rows_b, cols_b, vals_b, x_block);
+          std::cout << "Moment map assembled" << std::endl;
           if (A_vector == nullptr)
             A_vector = contribution;
           else
@@ -1663,14 +1790,8 @@ auto elements= this->sigmas_[key][sigma_index];
 i++;
     if (vals_b.empty()) continue;
 
-    auto S_block_sparse = Matrix::sparse(
-        n_constraints, n_vars_block,
-        monty::new_array_ptr(rows_b),
-        monty::new_array_ptr(cols_b),
-        monty::new_array_ptr(vals_b)
-    );
-
-    auto contribution = Expr::mul(S_block_sparse, l_block);
+    auto contribution = sparse_linear_image_double(
+        n_constraints, n_vars_block, rows_b, cols_b, vals_b, l_block);
   
     if (Lamba_vector == nullptr)
       Lamba_vector = contribution;
@@ -1689,6 +1810,8 @@ i++;
 	Expression::t totalvec = A_vector;
 	if (state_optimality_A_vector.get() != nullptr)
 	  totalvec = Expr::add(totalvec, state_optimality_A_vector);
+    if (state_optimality_parameter_correction.get() != nullptr)
+      totalvec = Expr::add(totalvec, state_optimality_parameter_correction);
     if (Lamba_vector.get() != nullptr)
 	{ totalvec = Expr::add(totalvec, Lamba_vector);}
     if (this->nr_of_linear_constraints > 0)
@@ -1719,8 +1842,34 @@ i++;
           totalvec, Expr::mul(zero_selector, zero_moment_multiplier_));
     }
 
+    // Keep parameters out of the large fixed-coefficient equality. Fusion's
+    // parameter expression compiler can overflow its work stack when a large
+    // numeric moment map is combined directly with a parameter vector.
+    energy_coefficient_rhs = this->b_;
+    if (!energy_parameter_support.empty())
+    {
+      const int size = static_cast<int>(energy_parameter_support.size());
+      auto energy_image = this->M_->variable("energy coefficient image", size,
+                                            Domain::unbounded());
+      this->M_->constraint(Expr::sub(energy_image,
+          this->b_->pick(monty::new_array_ptr(energy_parameter_support))), Domain::equalsTo(0.0));
+      std::vector<int> columns;
+      for (int i = 0; i < size; ++i)
+        columns.push_back(i);
+      auto scatter = Matrix::sparse(n_constraints, size,
+          monty::new_array_ptr(energy_parameter_support), monty::new_array_ptr(columns),
+          monty::new_array_ptr(std::vector<double>(size, 1.0)));
+      energy_coefficient_rhs = Expr::mul(scatter, energy_image);
+    }
+    else if (n_constraints > 50000)
+    {
+      auto energy_image = this->M_->variable("energy coefficient image", n_constraints,
+                                            Domain::unbounded());
+      this->M_->constraint(Expr::sub(energy_image, this->b_), Domain::equalsTo(0.0));
+      energy_coefficient_rhs = energy_image;
+    }
     final_constraint_ = this->M_->constraint(
-        Expr::add(Expr::add(totalvec, epsilon_vec_flat), this->b_), Domain::equalsTo(0.));
+        Expr::add(Expr::add(totalvec, epsilon_vec_flat), energy_coefficient_rhs), Domain::equalsTo(0.));
 
     return;
   }

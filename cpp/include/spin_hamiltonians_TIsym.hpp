@@ -29,10 +29,10 @@ inline SumOfOperators build_periodic_tfi_1d_operator(
       {
             const int next = (site + 1) % L;
             hamiltonian.insert(operator_and_coeff(
-                  J, {spin_op("z", {0, site}, offset),
-                      spin_op("z", {0, next}, offset)}));
+                  J, {spin_op("x", {0, site}, offset),
+                      spin_op("x", {0, next}, offset)}));
             hamiltonian.insert(operator_and_coeff(
-                  h, {spin_op("x", {0, site}, offset)}));
+                  h, {spin_op("z", {0, site}, offset)}));
       }
       return hamiltonian;
 }

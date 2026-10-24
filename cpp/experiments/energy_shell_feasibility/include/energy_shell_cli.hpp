@@ -29,6 +29,8 @@ struct energy_shell_cli_options
   std::string symmetry_sector{"none"};
   std::string output;
   double solver_tolerance{1e-8};
+  int solver_threads{0};
+  double solver_max_time{0.};
   double J{-1.};
   double field{-1.};
   double Delta{1.};
@@ -78,6 +80,10 @@ inline energy_shell_cli_options parse_energy_shell_cli(
     else if (argument == "--output") options.output = value_after(index);
     else if (argument == "--solver-tolerance")
       options.solver_tolerance = std::stod(value_after(index));
+    else if (argument == "--solver-threads")
+      options.solver_threads = std::stoi(value_after(index));
+    else if (argument == "--solver-max-time")
+      options.solver_max_time = std::stod(value_after(index));
     else if (argument == "--J") options.J = std::stod(value_after(index));
     else if (argument == "--field")
       options.field = std::stod(value_after(index));
@@ -92,7 +98,8 @@ inline energy_shell_cli_options parse_energy_shell_cli(
           "--L N --Lx N --Ly N --boundary periodic --E-low E --E-up E "
           "--moment-level N --shell-level N --stationarity-level "
           "none|basis|pairwise --symmetry-sector none --output FILE "
-          "--solver-tolerance T --J J --field H --Delta D --verbose "
+          "--solver-tolerance T --solver-threads N --solver-max-time SECONDS "
+          "--J J --field H --Delta D --verbose "
           "--no-block-diagonalization");
     else
       throw std::invalid_argument("unknown option: " + argument);
@@ -100,6 +107,9 @@ inline energy_shell_cli_options parse_energy_shell_cli(
   if (options.boundary != "periodic")
     throw std::invalid_argument(
         "only periodic boundaries are supported by the current lattice path");
+  if (options.solver_threads < 0 || !std::isfinite(options.solver_max_time) ||
+      options.solver_max_time < 0.)
+    throw std::invalid_argument("solver threads and maximum time must be nonnegative");
   if (options.symmetry_sector != "none")
     throw std::invalid_argument(
         "physical Hilbert-space symmetry-sector targeting is not supported");
@@ -146,7 +156,20 @@ inline basis_structure_with_sub build_energy_shell_basis(
       get_order_four_monomials_1d_double(states, sectors, Lx, Ly, true);
   }
 
-  if (options.model == "tfi1d" || !options.use_block_diagonalization)
+  if (options.model == "tfi1d" && options.use_block_diagonalization)
+  {
+    basis_structure_with_sub parity_states;
+    for (int sector = 0; sector < 2; ++sector)
+      for (int subsector = 0; subsector < 2; ++subsector)
+        parity_states[sector][subsector] = {};
+    for (const auto &sector : states)
+      for (const auto &subsector : sector.second)
+        for (const auto &op : subsector.second)
+          parity_states[get_sec_tfi(op) == 1 ? 0 : 1][subsector.first]
+              .push_back(op);
+    return parity_states;
+  }
+  if (!options.use_block_diagonalization)
   {
     basis_structure_with_sub merged;
     merged[0][0] = {};
@@ -172,8 +195,10 @@ inline std::string format_block_sizes(const std::vector<int> &sizes)
   return output.str();
 }
 
-inline energy_shell_result run_energy_shell_case(
-    const energy_shell_cli_options &options)
+// Own all objects for the callback lifetime. Scans update only the endpoints.
+template <typename Callback>
+inline auto with_energy_shell_case(
+    const energy_shell_cli_options &options, Callback &&callback)
 {
   if (options.model != "tfi1d" && options.model != "xxz1d" &&
       options.model != "xxz2d")
@@ -194,9 +219,8 @@ inline energy_shell_result run_energy_shell_case(
   const std::string permutations =
       (options.model == "tfi1d" || !options.use_block_diagonalization)
           ? "None" : "xyz";
-  const std::string sign_symmetry =
-      (options.model == "tfi1d" || !options.use_block_diagonalization)
-          ? "None" : "xyz";
+  const std::string sign_symmetry = !options.use_block_diagonalization
+      ? "None" : options.model == "tfi1d" ? "xy" : "xyz";
   SquareLattice lattice(
       states, Lx, Ly, square_symmetry, false, permutations, sign_symmetry,
       {}, std::nullopt, options.shell_level, hamiltonian,
@@ -205,6 +229,10 @@ inline energy_shell_result run_energy_shell_case(
   mosek::fusion::Model::t model =
       new mosek::fusion::Model("energy_shell_feasibility");
   auto dispose = monty::finally([&]() { model->dispose(); });
+  if (options.solver_threads > 0)
+    model->setSolverParam("numThreads", options.solver_threads);
+  if (options.solver_max_time > 0.)
+    model->setSolverParam("optimizerMaxTime", options.solver_max_time);
   if (options.verbose)
     model->setLogHandler([](const std::string &message) {
       std::cout << message << std::flush;
@@ -217,5 +245,13 @@ inline energy_shell_result run_energy_shell_case(
   relaxation_options.verbose = options.verbose;
   energy_shell_relaxation relaxation(
       lattice, model, relaxation_options, rdms_struct{}, false);
-  return relaxation.solve_feasibility();
+  return callback(relaxation);
+}
+
+inline energy_shell_result run_energy_shell_case(
+    const energy_shell_cli_options &options)
+{
+  return with_energy_shell_case(options, [](auto &relaxation) {
+    return relaxation.solve_feasibility();
+  });
 }
